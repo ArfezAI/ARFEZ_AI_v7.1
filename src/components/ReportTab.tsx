@@ -62,46 +62,22 @@ export function ReportTab({ priorReports }: ReportTabProps) {
             <Download className="w-3.5 h-3.5" />
             A0 Raporunu İndir
           </button>
-          <a
-            href="/21122026_GOOGLE.md"
-            download="21122026_GOOGLE.md"
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-white border border-slate-300 text-slate-800 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Download className="w-3.5 h-3.5" />
-            21122026_GOOGLE.md
-          </a>
-          <a
-            href="/21122026_GOOGLE_AI_5.md"
-            download="21122026_GOOGLE_AI_5.md"
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-white border border-slate-300 text-slate-800 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Download className="w-3.5 h-3.5" />
-            21122026_GOOGLE_AI_5.md
-          </a>
-          <a
-            href="/21122026_A0_FINAL_REPORT.md"
-            download="21122026_A0_FINAL_REPORT.md"
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-emerald-700 text-white rounded-md hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Download className="w-3.5 h-3.5" />
-            NİHAİ A0 Raporu (.md)
-          </a>
         </div>
       </div>
 
-      <div className="bg-amber-50 border border-amber-200 rounded-md p-4 space-y-3">
+      <div className="bg-slate-50 border border-slate-200 rounded-md p-4 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold text-slate-900">
-              P0 Onarım Paketi (p0-repair-2026-12-21 · 24 Dosya)
+              İndirilebilir Paketler &amp; Kanonik Manifest (v7.1-SYNC-2026-12-21-P0)
             </h3>
-            <p className="text-xs text-slate-700 mt-0.5">
-              P0-01..P0-06 yerel paketi (9 tarihsel rapor + v7.0 + EK-N.1 düzeltmeli v7.1 + 8 prompt + manifest + denetim/final rapor). GitHub push bu ortamda BLOCKED (yazma yetkisi yok).
+            <p className="text-xs text-slate-600 mt-0.5">
+              Tek kaynak klasör düzeni: bağlayıcı şartname kökte (ARFEZ_AI_v7.1.md), Python motoru (arfez_repo/), güncel promptlar (prompts/), dokümantasyon ve arşiv (docs/).
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <a
-              href="/p0_repair/ARFEZ_V71_P0_REPAIR_BUNDLE_20261221.zip"
+              href="/downloads/ARFEZ_V71_P0_REPAIR_BUNDLE_20261221.zip"
               download="ARFEZ_V71_P0_REPAIR_BUNDLE_20261221.zip"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
             >
@@ -109,7 +85,7 @@ export function ReportTab({ priorReports }: ReportTabProps) {
               24 Dosyalık P0 ZIP
             </a>
             <a
-              href="/p0_repair/arfez_repo_canonical_P0_05.zip"
+              href="/downloads/arfez_repo_canonical_P0_05.zip"
               download="arfez_repo_canonical_P0_05.zip"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 text-slate-800 rounded-md hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
             >
@@ -119,79 +95,22 @@ export function ReportTab({ priorReports }: ReportTabProps) {
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
-          {[
-            '20261221_P0_REPAIR_FINAL_REPORT.md',
-            'ARFEZ_V71_PROMPT_AUDIT_AND_REBUILD.md',
-            'PROMPT_MANIFEST.json',
-            'ARFEZ_AI_v7.1.md',
-            'ARFEZ_AI_v7.0.md',
-            'ARFEZ_AI_v7.0_ARCHIVE_NOTE.md',
-            'PROMPT_A0.md',
-            'PROMPT_GITHUB_2.md',
-          ].map((file) => (
-            <a
-              key={`p0-${file}`}
-              href={`/p0_repair/${file}`}
-              download={file}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono bg-white border border-amber-300 text-slate-800 rounded-md hover:bg-amber-100 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5 text-amber-800" />
-              {file}
-            </a>
-          ))}
-        </div>
-      </div>
-
-      <div className="bg-slate-50 border border-slate-200 rounded-md p-4 space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">
-              Yeniden Yapılandırılmış Prompt Paketi (v7.1-SYNC-2026-12-21)
-            </h3>
-            <p className="text-xs text-slate-600 mt-0.5">
-              Ortak 6 aşamalı protokol, YYYYMMDD_AGENT_ID_REPORT.md standardı ve NEXT_AGENT_HANDOFF ile güncellenmiş 8 tam prompt dosyası (Yerel paket — GITHUB_WRITE_UNVERIFIED)
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <a
-              href="/rebuilt_prompts/ARFEZ_V71_PROMPT_AUDIT_AND_REBUILD.md"
-              download="ARFEZ_V71_PROMPT_AUDIT_AND_REBUILD.md"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Denetim &amp; Geçiş Raporu (.md)
-            </a>
-            <a
-              href="/rebuilt_prompts/PROMPT_MANIFEST.json"
-              download="PROMPT_MANIFEST.json"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 text-slate-800 rounded-md hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              PROMPT_MANIFEST.json
-            </a>
-          </div>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          {[
-            'PROMPT_A0.md',
-            'PROMPT_GITHUB.md',
-            'PROMPT_GITHUB_2.md',
-            'PROMPT_A1.md',
-            'PROMPT_A2.md',
-            'PROMPT_A3.md',
-            'PROMPT_A4.md',
-            'PROMPT_A5.md',
-          ].map((file) => (
-            <a
-              key={file}
-              href={`/rebuilt_prompts/${file}`}
-              download={file}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono bg-white border border-slate-300 text-slate-800 rounded-md hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5 text-slate-600" />
-              {file}
-            </a>
-          ))}
+          <a
+            href="/downloads/20261221_P0_REPAIR_FINAL_REPORT.md"
+            download="20261221_P0_REPAIR_FINAL_REPORT.md"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono bg-white border border-slate-300 text-slate-800 rounded-md hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5 text-slate-600" />
+            20261221_P0_REPAIR_FINAL_REPORT.md
+          </a>
+          <a
+            href="/downloads/PROMPT_MANIFEST.json"
+            download="PROMPT_MANIFEST.json"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono bg-white border border-slate-300 text-slate-800 rounded-md hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5 text-slate-600" />
+            PROMPT_MANIFEST.json
+          </a>
         </div>
       </div>
 
