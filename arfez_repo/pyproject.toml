@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arfez-ai"
+version = "7.1.0"
+description = "ARFEZ AI v7.1 core modules, SSOT configuration loader, and offline verification suite"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+yaml = [
+    "PyYAML>=6.0,<7.0",
+]
+numerics = [
+    "numpy>=1.26,<3.0",
+]
+test = [
+    "pytest>=8.0,<9.0",
+]
+dev = [
+    "PyYAML>=6.0,<7.0",
+    "numpy>=1.26,<3.0",
+    "pytest>=8.0,<9.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["arfez*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-q"

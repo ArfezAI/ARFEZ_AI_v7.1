@@ -1,0 +1,189 @@
+{
+  "manifest_version": "v7.1-SYNC-2026-12-21-P0",
+  "base_main_commit": "9ab31a47a6d0",
+  "target_repair_branch": "p0-repair-2026-12-21",
+  "canonical_spec": "ARFEZ_AI_v7.1.md",
+  "historical_spec_preserved": "ARFEZ_AI_v7.0.md",
+  "historical_spec_source_commit": "302a469f59b9aee86e951b4cac0b0ac8eb5e71dd",
+  "historical_reports_archive": "archive/historical_reports/ (9 reports from cba8822e97b2767acd1f1f383c1dd4ac28b3cd57)",
+  "github_2_code_access_method": "METHOD_B_REQUIRED_ZIP_ATTACHMENT (canonical root: arfez_repo/; spec from GitHub main ARFEZ_AI_v7.1.md)",
+  "repo_url": "https://github.com/ArfezAI/ARFEZ_AI_v6.2.1_FINAL",
+  "default_branch": "main",
+  "naming_standard": "YYYYMMDD_AGENT_ID_REPORT.md",
+  "a0_report_standard": {
+    "dispatch": "YYYYMMDD_A0_DISPATCH_REPORT.md",
+    "dispatch_multi_session": "YYYYMMDD_A0_DISPATCH_REPORT_S{NN}.md",
+    "final": "YYYYMMDD_A0_FINAL_REPORT.md",
+    "final_multi_session": "YYYYMMDD_A0_FINAL_REPORT_S{NN}.md"
+  },
+  "workflows": {
+    "MOD_1_SPEC_REVIEW": {
+      "description": "Selective manual specialist dispatch based on P7/ODR needs; not all agents mandatory.",
+      "selectable_specialists": [
+        "A2",
+        "A3",
+        "A4",
+        "A_GITHUB",
+        "GITHUB_2"
+      ],
+      "dispatch_mode": "MANUAL_AGENT_DISPATCH"
+    },
+    "MOD_2_INVESTMENT_ANALYSIS": {
+      "core_sequence": [
+        "A0_DISPATCH",
+        "A1",
+        "A2",
+        "A3",
+        "A4",
+        "A5",
+        "A0_FINAL_REVIEW"
+      ],
+      "conditional_side_tasks": [
+        "A_GITHUB",
+        "GITHUB_2"
+      ],
+      "dispatch_mode": "MANUAL_AGENT_DISPATCH"
+    }
+  },
+  "collision_suffix": "_S{NN}_R{NN}",
+  "date_timezone": "UTC",
+  "dispatch_mode": "MANUAL_AGENT_DISPATCH",
+  "auto_orchestration": "DISABLED",
+  "normative_authority": "PROJECT_OWNER",
+  "github_write_status_of_this_build": "BLOCKED_NO_GITHUB_WRITE_TOKEN (LOCAL_REPAIR_BUNDLE_ONLY)",
+  "immutable_locks": {
+    "LIVE_EXECUTION_ALLOWED": false,
+    "AUTO_EXECUTE_DEFAULT": false,
+    "PHASE_1_CORE_ONLY": true,
+    "ENABLE_PYRAMIDING": false,
+    "ENABLE_ASYMMETRIC_TPSL": false,
+    "ENABLE_CAPITAL_ROTATION": false,
+    "ENABLE_S_VOLUME_INST": false,
+    "ENABLE_S_VALUATION": false
+  },
+  "prompts": [
+    {
+      "agent_id": "A0",
+      "new_prompt_file": "PROMPT_A0.md",
+      "legacy_prompt_file": "PROMPT_GOOGLE_AI_3.md",
+      "legacy_prompt_sha256": "476de1e84fba68e7b5082f1e2bb8b549ddb0adda875cba4471d60ab5839cf831",
+      "new_prompt_sha256": "3a8fafa85828dc933d8e5eb5dc32a27b1aee88b651292f6fb8c8ce18c66a3338",
+      "new_prompt_bytes": 94040,
+      "new_prompt_lines": 722,
+      "prompt_version": "v7.1-SYNC-2026-12-21-P0",
+      "fixed_output_report": "YYYYMMDD_A0_DISPATCH_REPORT.md | YYYYMMDD_A0_FINAL_REPORT.md",
+      "legacy_replacements_applied": 20,
+      "next_agent": "MOD 1: selected specialist | MOD 2: A1 (or PROJECT_OWNER after FINAL)",
+      "all_17_checks_passed": true,
+      "new_prompt_git_blob_sha": "3535d692b2928edeefb33c357ffc17d87158536a"
+    },
+    {
+      "agent_id": "A_GITHUB",
+      "new_prompt_file": "PROMPT_GITHUB.md",
+      "legacy_prompt_file": "PROMPT_GITHUB.md",
+      "legacy_prompt_sha256": "0832fad075a017cc0089d1a40a3fe2b26d2e700ca6b42bd3543ba2bdf7b2cfcb",
+      "new_prompt_sha256": "98522806557c91a30cae822ef06f49ecd67c621f423e71901226edfca5695c92",
+      "new_prompt_bytes": 63108,
+      "new_prompt_lines": 939,
+      "prompt_version": "v7.1-SYNC-2026-12-21-P0",
+      "fixed_output_report": "YYYYMMDD_A_GITHUB_REPORT.md",
+      "legacy_replacements_applied": 0,
+      "next_agent": "GITHUB_2 (conditional) or A0 / PROJECT_OWNER",
+      "all_17_checks_passed": true,
+      "new_prompt_git_blob_sha": "124d28c1330dbb3b67fe585696c735c24b08bc83",
+      "role_in_mod2": "CONDITIONAL_SIDE_TASK"
+    },
+    {
+      "agent_id": "GITHUB_2",
+      "new_prompt_file": "PROMPT_GITHUB_2.md",
+      "legacy_prompt_file": "PROMPT_GITHUB_2.md",
+      "legacy_prompt_sha256": "0e228efbfb8f639d7aa5e4a165752f7cb185bec2673596ffc00c55000aade6f8",
+      "new_prompt_sha256": "9d0aeecbe11823ed224be0c7307dfde61ac5f9689fc1996025842b8bfbac762c",
+      "new_prompt_bytes": 65600,
+      "new_prompt_lines": 638,
+      "prompt_version": "v7.1-SYNC-2026-12-21-P0",
+      "fixed_output_report": "YYYYMMDD_GITHUB_2_REPORT.md",
+      "legacy_replacements_applied": 0,
+      "next_agent": "A0 / PROJECT_OWNER (conditional return to chain)",
+      "all_17_checks_passed": true,
+      "new_prompt_git_blob_sha": "881a1fe95e925d2a5e0bb2235218131c77b6c0b0",
+      "role_in_mod2": "CONDITIONAL_SIDE_TASK",
+      "required_code_input": "ZIP attachment containing canonical arfez_repo/ (Method B)"
+    },
+    {
+      "agent_id": "A1",
+      "new_prompt_file": "PROMPT_A1.md",
+      "legacy_prompt_file": "PROMPT_GOOGLE_AI_1.md",
+      "legacy_prompt_sha256": "c5d8bc41e2741a826b9ee22b6eed82273283a8a7feba3d3b1993d4eae1b64269",
+      "new_prompt_sha256": "382ca6ad88d565b98787dc2e59dada7766327dbbba11b6afdf6fa3c55d100e73",
+      "new_prompt_bytes": 101522,
+      "new_prompt_lines": 710,
+      "prompt_version": "v7.1-SYNC-2026-12-21-P0",
+      "fixed_output_report": "YYYYMMDD_A1_REPORT.md",
+      "legacy_replacements_applied": 19,
+      "next_agent": "A2",
+      "all_17_checks_passed": true,
+      "new_prompt_git_blob_sha": "d833e18b56747fbcf0f09f88a152fe0f4e92141f"
+    },
+    {
+      "agent_id": "A2",
+      "new_prompt_file": "PROMPT_A2.md",
+      "legacy_prompt_file": "PROMPT_GOOGLE_AI_2.md",
+      "legacy_prompt_sha256": "9889244deefcbd0cfbb20a0e14334ab4419a811e97856c08dc5ff173a7a19406",
+      "new_prompt_sha256": "5bd1f40bd39a609c80bc924441955c30741dca7a497112aed272d1ae23c52834",
+      "new_prompt_bytes": 77488,
+      "new_prompt_lines": 623,
+      "prompt_version": "v7.1-SYNC-2026-12-21-P0",
+      "fixed_output_report": "YYYYMMDD_A2_REPORT.md",
+      "legacy_replacements_applied": 16,
+      "next_agent": "A3",
+      "all_17_checks_passed": true,
+      "new_prompt_git_blob_sha": "53c58b1276054c8f94c0b63790b8a92bd82c80f9"
+    },
+    {
+      "agent_id": "A3",
+      "new_prompt_file": "PROMPT_A3.md",
+      "legacy_prompt_file": "PROMPT_GOOGLE_AI_4.md",
+      "legacy_prompt_sha256": "ec2e51ca76bd7ba26aead030e2fea19caba916d719310a531f975d6e9a62b9ef",
+      "new_prompt_sha256": "d873c23b70ecafdea540aadc24ab486ae6bef96f39084cd2314f313fd78be9f1",
+      "new_prompt_bytes": 64612,
+      "new_prompt_lines": 612,
+      "prompt_version": "v7.1-SYNC-2026-12-21-P0",
+      "fixed_output_report": "YYYYMMDD_A3_REPORT.md",
+      "legacy_replacements_applied": 25,
+      "next_agent": "A4",
+      "all_17_checks_passed": true,
+      "new_prompt_git_blob_sha": "c8b0fe0407f3a21d9a531bfdf530c755a617aed5"
+    },
+    {
+      "agent_id": "A4",
+      "new_prompt_file": "PROMPT_A4.md",
+      "legacy_prompt_file": "PROMPT_GOOGLE_AI_5.md",
+      "legacy_prompt_sha256": "2d848045e6d856e5d3406eec5edaa6a3efc94d074010d29db79ca104d6f9962c",
+      "new_prompt_sha256": "c6ffda47663f82efa35ae8c0d90ac163dc13366d9c0b847f33333216c18a4ed7",
+      "new_prompt_bytes": 85604,
+      "new_prompt_lines": 736,
+      "prompt_version": "v7.1-SYNC-2026-12-21-P0",
+      "fixed_output_report": "YYYYMMDD_A4_REPORT.md",
+      "legacy_replacements_applied": 34,
+      "next_agent": "A5",
+      "all_17_checks_passed": true,
+      "new_prompt_git_blob_sha": "ee2a4ef215d5a8aeff1ad22df2c66b5239717005"
+    },
+    {
+      "agent_id": "A5",
+      "new_prompt_file": "PROMPT_A5.md",
+      "legacy_prompt_file": "PORMPT_GEMINI.md",
+      "legacy_prompt_sha256": "9f81ebb22e666fec1ccdf8b112489c95f231d13411f34b077315449679da423b",
+      "new_prompt_sha256": "9005cd2e1ecb6effd2f47f832ac2b766387945b32f7f31ea14f0488f3d05876d",
+      "new_prompt_bytes": 55939,
+      "new_prompt_lines": 552,
+      "prompt_version": "v7.1-SYNC-2026-12-21-P0",
+      "fixed_output_report": "YYYYMMDD_A5_REPORT.md",
+      "legacy_replacements_applied": 42,
+      "next_agent": "A0_FINAL_REVIEW (YYYYMMDD_A0_FINAL_REPORT.md)",
+      "all_17_checks_passed": true,
+      "new_prompt_git_blob_sha": "2387bac7408e72530319e0031b8fb950e39cce01"
+    }
+  ]
+}

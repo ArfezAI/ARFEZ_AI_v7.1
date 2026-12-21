@@ -1,0 +1,6 @@
+{
+  "name": "ARFEZ AI v7.1 — A0 Koordinatör Paneli",
+  "description": "ARFEZ AI v7.1 MOD 2 yatırım analizi oturum yönetimi, portföy denetimi, 40 hisse kapı doğrulaması ve A1–A5 manuel görev dağıtım zarfı üreticisi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,8 @@
+# ARFEZ AI v7.1 Python Dependencies
+#
+# Core runtime requires NO mandatory external packages (pure Python 3.11+ stdlib).
+# Optional packages supported by existing compatibility layers:
+#
+# PyYAML>=6.0,<7.0   # Optional: used by arfez.core.config_loader.parse_yaml_minimal if installed
+# numpy>=1.26,<3.0   # Optional: arfez.core._compat provides pure-Python fallbacks
+# pytest>=8.0,<9.0   # Optional: tests run via `python -m tests.run_all_tests` without pytest

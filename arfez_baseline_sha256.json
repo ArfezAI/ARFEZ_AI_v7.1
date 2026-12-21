@@ -1,0 +1,178 @@
+{
+  "AGENT_CROSS_AUDIT_REPORT.md": {
+    "bytes": 3765,
+    "sha256": "0957097f0c833fb0fa4a553b085b8c077ce0cb439acd696eeefcd2ba81404632"
+  },
+  "ARFEZ_AI_v7.1.md": {
+    "bytes": 1144610,
+    "sha256": "b56e3056d91be2bf9e5c5dd9de6962ce29c0ca4bba8257ed3645aa3dc9c70e2d"
+  },
+  "App.tsx": {
+    "bytes": 7166,
+    "sha256": "ca94875ba3f8bba39f3548eda2cd6e7382ddc4b7a76cd0ed68a9b4520a5d7cba"
+  },
+  "CriticalReviewView.tsx": {
+    "bytes": 16878,
+    "sha256": "00e1f140f6390f520248196c591dfbd6ea24f69820dc9c98858d2f70d2fe17c0"
+  },
+  "CriticalSimulators.tsx": {
+    "bytes": 40642,
+    "sha256": "0333ee2432d2d5dd9af2092985b01ff82e80203ebdbcd094f5f8815c07c27821"
+  },
+  "DIS_AJANLARIN_ONERILERI": {
+    "bytes": 1,
+    "sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+  },
+  "OdrRegistryView.tsx": {
+    "bytes": 12688,
+    "sha256": "bd221f41dc4b73648c85f6456284ad26b149f63c9283fc5684eea4d0766d8bc3"
+  },
+  "OperationalRulesView.tsx": {
+    "bytes": 10962,
+    "sha256": "d946ab459a61203cdcc59c123ef5f28e8b2de82b18ee7015e12c5bd476d6e48f"
+  },
+  "PORMPT_GEMINI.md": {
+    "bytes": 42689,
+    "sha256": "0244536434b386e21ca27bb89811e6cd581ecfb19cb65d8cac3902d4e778c351"
+  },
+  "PROMPT_GITHUB.md": {
+    "bytes": 48775,
+    "sha256": "4ff992349b2b2bb9fbf90e93a2718f246e784c1ca568208c6719cfa303775561"
+  },
+  "PROMPT_GITHUB_2.md": {
+    "bytes": 51508,
+    "sha256": "85089a74a71bf9d6495e95daf13190e36d6b939b078e8cb0b13cac3cace0ac06"
+  },
+  "PROMPT_GOOGLE_AI_1.md": {
+    "bytes": 84060,
+    "sha256": "e4081d1ae44175a2d23ab3444214b5da48ce44009a5fa0e1336ea1f33e09b143"
+  },
+  "PROMPT_GOOGLE_AI_2.md": {
+    "bytes": 57559,
+    "sha256": "20cb644475808891152d9a43f9a7205eda90ca002ad58c24e1f83b0adf5586dd"
+  },
+  "PROMPT_GOOGLE_AI_3.md": {
+    "bytes": 56903,
+    "sha256": "65848b7b1fc60bb86ac778a1fb38767fc3ad532dcdf844e5f69645a4bd4f6c8b"
+  },
+  "PROMPT_GOOGLE_AI_4.md": {
+    "bytes": 48007,
+    "sha256": "eeeceee203a8c86c5183248278bedbfc1682a9f44283e7e72df4b34e6f862e92"
+  },
+  "PROMPT_GOOGLE_AI_5.md": {
+    "bytes": 66494,
+    "sha256": "7495fa6d606b97e1ef456b3c95bd7c320ddae3d1db8a9a01a92f6d96a7d905e4"
+  },
+  "SpecAuditReportView.tsx": {
+    "bytes": 14538,
+    "sha256": "e25a03efa06a30b52257e82350093d182be165909e37c720246bd89be9abfd84"
+  },
+  "VERIFICATION_EVIDENCE.json": {
+    "bytes": 2444,
+    "sha256": "38f2ac8da5df3bb5bc4193c7b6551971bbeee19ae0364e1835c19f0fda7e2584"
+  },
+  "VERIFICATION_REPORT.md": {
+    "bytes": 1655,
+    "sha256": "186973905f01fe9b78af6f1a8807f22949fda5afda21db5ce20f39a483b83160"
+  },
+  "__init__.py": {
+    "bytes": 45,
+    "sha256": "506c80ced4557ebebcb81fdbdcbb2fb6ccf1779c3b9438dc811b8943c4c16871"
+  },
+  "_compat.py": {
+    "bytes": 2993,
+    "sha256": "4ef80a9848be6e4cdcea9413873b79fc29c32cad79d786b1e2a0459a59d53bb2"
+  },
+  "agent_governance.py": {
+    "bytes": 9566,
+    "sha256": "4eae1e8e9fc6aebb212e1acdb71006e736e3bb02470194c15bd3c8d24701d694"
+  },
+  "arfezSpecData.ts": {
+    "bytes": 60816,
+    "sha256": "c973c23e5c390a32ad037f274e00a49668f7cd10cf17ea30342093159dc1fef5"
+  },
+  "auth_service.py": {
+    "bytes": 20841,
+    "sha256": "73f830a0c93d19c8a5ae1d2ecc23415bc98b1eadd7848d841c813e0544c75280"
+  },
+  "config_loader.py": {
+    "bytes": 8045,
+    "sha256": "fb0b2e7713fdfbcf2f4f1942f90c5f1be0987c9a727a2170481b4dfc9ae0c3c1"
+  },
+  "data_sanity_guard.py": {
+    "bytes": 9557,
+    "sha256": "91aedcbf8916915b7292bd1b7b4e8e18da691f53488f5a1db861def473c158e8"
+  },
+  "financial_engines.py": {
+    "bytes": 20080,
+    "sha256": "dece2d66dde9caa0f7275ecc4c241ee883fa6af7c58e1ee01cc129f0acabfe25"
+  },
+  "gates.py": {
+    "bytes": 3656,
+    "sha256": "929afeaf57b77bc2f859ffe0cbec3c842055d60f353e3348b3de6c6e088a16b8"
+  },
+  "index.css": {
+    "bytes": 720,
+    "sha256": "2b018da516b0e804faf1f9a50bc89a82e03174937a69a315de156c4882d9c2b0"
+  },
+  "main.tsx": {
+    "bytes": 159,
+    "sha256": "30d02ee59cb6576973dea4368093b2dcae692a40668f288fdbc66a114873fcd3"
+  },
+  "pipeline.py": {
+    "bytes": 26468,
+    "sha256": "f173b63bc5c1ccb26a2dd7d6137fcc0e0ac7233190f5566b2439c8f40dea93c3"
+  },
+  "pit_guard.py": {
+    "bytes": 8993,
+    "sha256": "c2fef42288f43c93cf78ac70bd520c090ba827b1ee0b80e171c9fb8ba26ea023"
+  },
+  "portfolio_state_store.py": {
+    "bytes": 56558,
+    "sha256": "c999d9de7bbf8219900e35baf64a9ec587168c099915bbfcaa99a1b6879388c9"
+  },
+  "risk_math_engines.py": {
+    "bytes": 24254,
+    "sha256": "fd78be49b57132d5aa0715b809d217e17a7bdf3cda5a955094ab6fa00d2774e6"
+  },
+  "rotation_engine.py": {
+    "bytes": 4207,
+    "sha256": "54957cc391628fcf10c1efb1e1a32e9e848399ff5768ab4cf06495fe7b3fcc70"
+  },
+  "run_all_tests.py": {
+    "bytes": 8876,
+    "sha256": "dd9522e8ef62bed6b6b63606b7ccb6c6f3e5c9c4267e0b8903f906e726c42de7"
+  },
+  "sell_engine.py": {
+    "bytes": 52854,
+    "sha256": "71358a7bac95c71e336d2bd8dc9f721ae8c02dcc4af30e36fcbedb96f0141696"
+  },
+  "spec.ts": {
+    "bytes": 2264,
+    "sha256": "26d10a58b67c48acdb7c9a93b78ca966d168eae7fcdd28a755d5dc1c1cc406da"
+  },
+  "test_ak40_scenarios.py": {
+    "bytes": 39710,
+    "sha256": "3d41102c5a75a54b8549da18a76699328f4eee0451198507777070b61fd3b52f"
+  },
+  "test_compat.py": {
+    "bytes": 1372,
+    "sha256": "4b762d4f7833f01cd713259312a76bc4527fbb4981182f773658d99578576896"
+  },
+  "test_priority7_suite.py": {
+    "bytes": 9985,
+    "sha256": "9a9ce7bc590ee7a18e5fa7a2e59e00fd652506c7d3e5d646c5f1942dcb09705a"
+  },
+  "test_sat_v621.py": {
+    "bytes": 54282,
+    "sha256": "9356542f4d51d5fc1fe2a84dcbc3c38c1d563535d812645d8f801a127cc4a91a"
+  },
+  "test_thresholds_ssot_and_pit.py": {
+    "bytes": 13720,
+    "sha256": "d8486ff06dd5701555086f929c25c273d7924af966e4b34c628d0904d75674ab"
+  },
+  "thresholds.yaml": {
+    "bytes": 18510,
+    "sha256": "034f8d6cae5fa937096c5ea8f2eb16ae628eb553c2bebb2f316f0aec89471e21"
+  }
+}
