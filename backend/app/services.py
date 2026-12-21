@@ -68,7 +68,7 @@ class ArfezStage1Service:
         locks = config_loader.verify_immutable_security_locks(self._bundle.raw)
         return {
             "status": "OK",
-            "stage": "STAGE_6_AGENT_ARCHIVE_AND_MANUAL_DISPATCH",
+            "stage": "STAGE_8_ACCEPTANCE_READY_SHADOW_PENDING",
             "canonical_python_root": "arfez_repo/",
             "config_hash": self._bundle.config_hash,
             "locks_verified": all(

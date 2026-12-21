@@ -16,7 +16,7 @@ from backend.app.services import ArfezStage1Service
 
 app = FastAPI(
     title="ARFEZ AI v7.1 API",
-    version="0.6.0-stage6",
+    version="0.8.0-stage8",
     description="Modular backend wrapping canonical arfez_repo/ core modules. LIVE_EXECUTION_ALLOWED=false.",
 )
 
