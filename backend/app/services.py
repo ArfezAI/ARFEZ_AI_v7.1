@@ -26,6 +26,7 @@ from backend.app.agent_archive_service import AgentReportArchiveService  # noqa:
 from backend.app.buy_scanner import BuyScannerService  # noqa: E402
 from backend.app.cycle_service import UnifiedCycleService  # noqa: E402
 from backend.app.data_assembler import SnapshotAssembler  # noqa: E402
+from backend.app.db.config import DatabaseUnavailableError  # noqa: E402
 from backend.app.evaluation_service import EvaluationAndPaperService  # noqa: E402
 from backend.app.portfolio_service import PortfolioLedgerService  # noqa: E402
 from backend.app.providers import build_default_providers  # noqa: E402
@@ -38,7 +39,14 @@ def _sha256_file(path: Path) -> str:
 class ArfezStage1Service:
     """Read-only Stage 1 facade over canonical arfez_repo core modules."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        env: str | None = None,
+        database_url: str | None = None,
+        sqlite_db_path: str | None = None,
+        auto_migrate: bool = False,
+    ) -> None:
         self._bundle = config_loader.load_thresholds(THRESHOLDS_PATH, enforce_locks=True)
         self._assembler = SnapshotAssembler()
         self._providers = build_default_providers()
@@ -51,42 +59,107 @@ class ArfezStage1Service:
             active_locks=locks,
             prompt_manifest_version=str(manifest.get("manifest_version", "UNKNOWN")),
         )
-        self._portfolio = PortfolioLedgerService(self._bundle.raw)
-        self._evaluation = EvaluationAndPaperService(
-            conn=self._portfolio._store.conn,
-            lock=self._portfolio._lock,
-            cfg=self._bundle.raw,
-        )
-        self._agent_archive = AgentReportArchiveService(
-            conn=self._portfolio._store.conn,
-            lock=self._portfolio._lock,
-            prompts_dir=PROMPTS_DIR,
-            manifest_path=MANIFEST_PATH,
-        )
+        self._degraded_reason: str | None = None
+        self._portfolio: PortfolioLedgerService | None = None
+        self._evaluation: EvaluationAndPaperService | None = None
+        self._agent_archive: AgentReportArchiveService | None = None
+        try:
+            self._portfolio = PortfolioLedgerService(
+                self._bundle.raw,
+                db_path=sqlite_db_path,
+                env=env,
+                database_url=database_url,
+                auto_migrate=auto_migrate,
+            )
+            if self._portfolio.is_sqlite and self._portfolio._store is not None:
+                self._evaluation = EvaluationAndPaperService(
+                    conn=self._portfolio._store.conn,
+                    lock=self._portfolio._lock,
+                    cfg=self._bundle.raw,
+                )
+                self._agent_archive = AgentReportArchiveService(
+                    conn=self._portfolio._store.conn,
+                    lock=self._portfolio._lock,
+                    prompts_dir=PROMPTS_DIR,
+                    manifest_path=MANIFEST_PATH,
+                )
+        except DatabaseUnavailableError as exc:
+            # Strict fail-closed policy: NEVER fall back to SQLite ':memory:'.
+            self._degraded_reason = str(exc)
+
+    def is_degraded_halt(self) -> bool:
+        return self._degraded_reason is not None or self._portfolio is None
+
+    def close(self) -> None:
+        if self._portfolio is not None:
+            self._portfolio.close()
+
+    def _require_portfolio(self) -> PortfolioLedgerService:
+        if self._portfolio is None:
+            raise DatabaseUnavailableError(self._degraded_reason or "DEGRADED_HALT: Database unavailable")
+        return self._portfolio
+
+    def _require_evaluation(self) -> EvaluationAndPaperService:
+        if self._evaluation is None:
+            if self._degraded_reason:
+                raise DatabaseUnavailableError(self._degraded_reason)
+            raise DatabaseUnavailableError(
+                "DEGRADED_HALT: PostgreSQL adapter for EvaluationAndPaperService is pending Task 1 follow-up."
+            )
+        return self._evaluation
+
+    def _require_agent_archive(self) -> AgentReportArchiveService:
+        if self._agent_archive is None:
+            if self._degraded_reason:
+                raise DatabaseUnavailableError(self._degraded_reason)
+            raise DatabaseUnavailableError(
+                "DEGRADED_HALT: PostgreSQL adapter for AgentReportArchiveService is pending Task 1 follow-up."
+            )
+        return self._agent_archive
 
     def get_health(self) -> Dict[str, Any]:
         locks = config_loader.verify_immutable_security_locks(self._bundle.raw)
+        locks_ok = all(
+            locks.get(k) == v
+            for k, v in {
+                "LIVE_EXECUTION_ALLOWED": False,
+                "AUTO_EXECUTE_DEFAULT": False,
+                "PHASE_1_CORE_ONLY": True,
+                "ENABLE_PYRAMIDING": False,
+                "ENABLE_ASYMMETRIC_TPSL": False,
+                "ENABLE_CAPITAL_ROTATION": False,
+                "ENABLE_S_VOLUME_INST": False,
+                "ENABLE_S_VALUATION": False,
+            }.items()
+        )
+        if self.is_degraded_halt():
+            return {
+                "status": "DEGRADED_HALT",
+                "stage": "TASK_1_POSTGRES_PERSISTENCE",
+                "canonical_python_root": "arfez_repo/",
+                "config_hash": self._bundle.config_hash,
+                "locks_verified": locks_ok,
+                "live_execution_allowed": False,
+                "auto_execute_default": False,
+                "database_mode": "POSTGRES_REQUIRED_UNAVAILABLE",
+                "database_status": "UNAVAILABLE",
+                "fallback_to_memory_used": False,
+                "detail": self._degraded_reason,
+            }
+        portfolio = self._require_portfolio()
+        db_ok = portfolio.adapter.ping()
         return {
-            "status": "OK",
-            "stage": "STAGE_8_ACCEPTANCE_READY_SHADOW_PENDING",
+            "status": "OK" if db_ok else "DEGRADED_HALT",
+            "stage": "TASK_1_POSTGRES_PERSISTENCE",
             "canonical_python_root": "arfez_repo/",
             "config_hash": self._bundle.config_hash,
-            "locks_verified": all(
-                locks.get(k) == v
-                for k, v in {
-                    "LIVE_EXECUTION_ALLOWED": False,
-                    "AUTO_EXECUTE_DEFAULT": False,
-                    "PHASE_1_CORE_ONLY": True,
-                    "ENABLE_PYRAMIDING": False,
-                    "ENABLE_ASYMMETRIC_TPSL": False,
-                    "ENABLE_CAPITAL_ROTATION": False,
-                    "ENABLE_S_VOLUME_INST": False,
-                    "ENABLE_S_VALUATION": False,
-                }.items()
-            ),
+            "locks_verified": locks_ok,
             "live_execution_allowed": False,
             "auto_execute_default": False,
-            "database_mode": "LOCAL_SQLITE_DEV_LEDGER_PG_DDL_READY",
+            "database_mode": portfolio.db_config.database_mode_label,
+            "database_status": "OK" if db_ok else "UNAVAILABLE",
+            "database_target": portfolio.db_config.redacted_target,
+            "fallback_to_memory_used": False,
         }
 
     def get_locks_and_config(self) -> Dict[str, Any]:
@@ -258,34 +331,34 @@ class ArfezStage1Service:
         )
 
     def get_portfolio(self) -> Dict[str, Any]:
-        return self._portfolio.get_portfolio_summary()
+        return self._require_portfolio().get_portfolio_summary()
 
     def get_portfolio_reconciliation(self) -> Dict[str, Any]:
-        return self._portfolio.get_reconciliation_snapshot()
+        return self._require_portfolio().get_reconciliation_snapshot()
 
     def open_position_manual(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return self._portfolio.open_position_manual(payload)
+        return self._require_portfolio().open_position_manual(payload)
 
     def record_forecast(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return self._portfolio.record_forecast(payload)
+        return self._require_portfolio().record_forecast(payload)
 
     def register_order_intent(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return self._portfolio.register_order_intent(payload)
+        return self._require_portfolio().register_order_intent(payload)
 
     def apply_fill_event(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return self._portfolio.apply_fill(payload)
+        return self._require_portfolio().apply_fill(payload)
 
     def evaluate_var_es(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return self._portfolio.evaluate_var_es(payload)
+        return self._require_portfolio().evaluate_var_es(payload)
 
     def evaluate_kill_switch(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return self._portfolio.evaluate_kill_switch(payload)
+        return self._require_portfolio().evaluate_kill_switch(payload)
 
     def evaluate_forecasts_vs_realized(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         pairs = payload.get("pairs", [])
         if not isinstance(pairs, list):
             raise ValueError("pairs must be a list")
-        return self._evaluation.evaluate_forecasts_vs_realized(pairs)
+        return self._require_evaluation().evaluate_forecasts_vs_realized(pairs)
 
     def run_walk_forward_check(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         obs = payload.get("observations", [])
@@ -293,25 +366,25 @@ class ArfezStage1Service:
             raise ValueError("observations must be a list")
         is_w = int(payload.get("is_window", 126))
         oos_w = int(payload.get("oos_window", 63))
-        return self._evaluation.run_walk_forward(obs, is_window=is_w, oos_window=oos_w)
+        return self._require_evaluation().run_walk_forward(obs, is_window=is_w, oos_window=oos_w)
 
     def record_paper_signal(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return self._evaluation.record_paper_signal(payload)
+        return self._require_evaluation().record_paper_signal(payload)
 
     def get_paper_gate_evaluation(self, kill_switch_state: str = "NORMAL") -> Dict[str, Any]:
-        return self._evaluation.get_paper_gate_evaluation(kill_switch_state=kill_switch_state)
+        return self._require_evaluation().get_paper_gate_evaluation(kill_switch_state=kill_switch_state)
 
     def build_agent_dispatch_packet(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return self._agent_archive.build_dispatch_packet(payload)
+        return self._require_agent_archive().build_dispatch_packet(payload)
 
     def archive_agent_report(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return self._agent_archive.archive_report(payload)
+        return self._require_agent_archive().archive_report(payload)
 
     def list_agent_reports(self, agent_id: str | None = None, workflow_mode: str | None = None) -> Dict[str, Any]:
-        return self._agent_archive.list_reports(agent_id=agent_id, workflow_mode=workflow_mode)
+        return self._require_agent_archive().list_reports(agent_id=agent_id, workflow_mode=workflow_mode)
 
     def get_agent_report(self, report_id: str) -> Dict[str, Any] | None:
-        return self._agent_archive.get_report(report_id)
+        return self._require_agent_archive().get_report(report_id)
 
     def build_reproducible_decision_envelope(
         self,

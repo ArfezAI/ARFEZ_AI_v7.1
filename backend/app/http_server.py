@@ -12,6 +12,7 @@ from typing import Any, Dict, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from backend.app.contracts import ContractValidationError
+from backend.app.db.config import DatabaseUnavailableError
 from backend.app.services import ArfezStage1Service
 
 
@@ -25,39 +26,43 @@ def dispatch_request(
     payload = body or {}
     qs = query or {}
     if method == "GET":
-        if path == "/api/health":
-            return 200, service.get_health()
-        if path == "/api/config/locks":
-            return 200, service.get_locks_and_config()
-        if path == "/api/governance/agents":
-            return 200, service.get_governance_agents()
-        if path == "/api/governance/manifest":
-            return 200, service.get_prompt_manifest_verification()
-        if path == "/api/gates/paper-status":
-            return 200, service.get_paper_gate_status()
-        if path == "/api/rotation/status":
-            return 200, service.get_rotation_status()
-        if path == "/api/data/providers":
-            return 200, service.get_data_providers_status()
-        if path == "/api/portfolio":
-            return 200, service.get_portfolio()
-        if path == "/api/portfolio/reconciliation":
-            return 200, service.get_portfolio_reconciliation()
-        if path == "/api/paper/gate":
-            return 200, service.get_paper_gate_evaluation()
-        if path == "/api/agents/reports":
-            a_id = qs.get("agent_id", [None])[0]
-            wf = qs.get("workflow_mode", [None])[0]
-            return 200, service.list_agent_reports(agent_id=a_id, workflow_mode=wf)
-        if path.startswith("/api/agents/reports/"):
-            rep_id = path[len("/api/agents/reports/"):].strip()
-            if not rep_id or "/" in rep_id:
-                return 400, {"error": "BAD_REQUEST", "detail": "Invalid report_id"}
-            rep = service.get_agent_report(rep_id)
-            if rep is None:
-                return 404, {"error": "NOT_FOUND", "report_id": rep_id}
-            return 200, rep
-        return 404, {"error": "NOT_FOUND", "path": path}
+        try:
+            if path == "/api/health":
+                health = service.get_health()
+                return (200 if health.get("status") == "OK" else 503), health
+            if path == "/api/config/locks":
+                return 200, service.get_locks_and_config()
+            if path == "/api/governance/agents":
+                return 200, service.get_governance_agents()
+            if path == "/api/governance/manifest":
+                return 200, service.get_prompt_manifest_verification()
+            if path == "/api/gates/paper-status":
+                return 200, service.get_paper_gate_status()
+            if path == "/api/rotation/status":
+                return 200, service.get_rotation_status()
+            if path == "/api/data/providers":
+                return 200, service.get_data_providers_status()
+            if path == "/api/portfolio":
+                return 200, service.get_portfolio()
+            if path == "/api/portfolio/reconciliation":
+                return 200, service.get_portfolio_reconciliation()
+            if path == "/api/paper/gate":
+                return 200, service.get_paper_gate_evaluation()
+            if path == "/api/agents/reports":
+                a_id = qs.get("agent_id", [None])[0]
+                wf = qs.get("workflow_mode", [None])[0]
+                return 200, service.list_agent_reports(agent_id=a_id, workflow_mode=wf)
+            if path.startswith("/api/agents/reports/"):
+                rep_id = path[len("/api/agents/reports/"):].strip()
+                if not rep_id or "/" in rep_id:
+                    return 400, {"error": "BAD_REQUEST", "detail": "Invalid report_id"}
+                rep = service.get_agent_report(rep_id)
+                if rep is None:
+                    return 404, {"error": "NOT_FOUND", "report_id": rep_id}
+                return 200, rep
+            return 404, {"error": "NOT_FOUND", "path": path}
+        except DatabaseUnavailableError as exc:
+            return 503, {"error": "DATABASE_UNAVAILABLE", "service_state": "DEGRADED_HALT", "detail": str(exc)}
 
     if method == "POST":
         try:
@@ -99,6 +104,8 @@ def dispatch_request(
                 return 200, service.archive_agent_report(payload)
             if path == "/api/gates/paper-status":
                 return 200, service.get_paper_gate_status(str(payload.get("kill_switch_state", "NORMAL")))
+        except DatabaseUnavailableError as exc:
+            return 503, {"error": "DATABASE_UNAVAILABLE", "service_state": "DEGRADED_HALT", "detail": str(exc)}
         except ContractValidationError as exc:
             return 422, {"error": "CONTRACT_VALIDATION_ERROR", "detail": str(exc)}
         except KeyError as exc:
@@ -150,8 +157,15 @@ def make_handler(service: ArfezStage1Service):
     return ArfezHandler
 
 
-def create_server(host: str = "127.0.0.1", port: int = 8000) -> ThreadingHTTPServer:
-    service = ArfezStage1Service()
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    *,
+    env: str | None = None,
+    database_url: str | None = None,
+    sqlite_db_path: str | None = None,
+) -> ThreadingHTTPServer:
+    service = ArfezStage1Service(env=env, database_url=database_url, sqlite_db_path=sqlite_db_path)
     return ThreadingHTTPServer((host, port), make_handler(service))
 
 

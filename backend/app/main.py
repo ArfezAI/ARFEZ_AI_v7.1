@@ -10,13 +10,15 @@ from typing import Any, Dict
 
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from backend.app.contracts import ContractValidationError
+from backend.app.db.config import DatabaseUnavailableError
 from backend.app.services import ArfezStage1Service
 
 app = FastAPI(
     title="ARFEZ AI v7.1 API",
-    version="0.8.0-stage8",
+    version="0.9.0-task1-postgres",
     description="Modular backend wrapping canonical arfez_repo/ core modules. LIVE_EXECUTION_ALLOWED=false.",
 )
 
@@ -30,9 +32,20 @@ app.add_middleware(
 service = ArfezStage1Service()
 
 
+@app.exception_handler(DatabaseUnavailableError)
+async def database_unavailable_handler(_request: Any, exc: DatabaseUnavailableError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={"error": "DATABASE_UNAVAILABLE", "service_state": "DEGRADED_HALT", "detail": str(exc)},
+    )
+
+
 @app.get("/api/health")
-def health() -> Dict[str, Any]:
-    return service.get_health()
+def health() -> Any:
+    payload = service.get_health()
+    if payload.get("status") != "OK":
+        return JSONResponse(status_code=503, content=payload)
+    return payload
 
 
 @app.get("/api/config/locks")

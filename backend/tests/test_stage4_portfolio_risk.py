@@ -154,7 +154,7 @@ class TestStage4PortfolioAndRisk(unittest.TestCase):
         # 6. Verify reconciliation snapshot
         code, rec = self._get("/api/portfolio/reconciliation")
         self.assertEqual(code, 200)
-        self.assertEqual(rec["database_mode"], "LOCAL_SQLITE_DEV_LEDGER_PG_DDL_READY")
+        self.assertEqual(rec["database_mode"], "LOCAL_SQLITE_IN_MEMORY_DEV_ONLY")
         self.assertEqual(rec["positions"][0]["current_quantity"], 75)
         self.assertEqual(rec["table_counts"]["forecasts"], 1)
         self.assertEqual(rec["table_counts"]["fill_ledger"], 1)
