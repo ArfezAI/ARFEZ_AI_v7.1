@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, Download } from 'lucide-react';
+import { AgentReportsListResponse, arfezApi } from '../api/arfezApi';
 import { AgentId, SESSION_MANIFEST } from '../data/arfezSession';
 import { buildA0FullReport } from '../utils/dispatchBuilder';
 
@@ -9,6 +10,26 @@ interface ReportTabProps {
 
 export function ReportTab({ priorReports }: ReportTabProps) {
   const [copied, setCopied] = useState(false);
+  const [dbReports, setDbReports] = useState<AgentReportsListResponse | null>(null);
+  const [dbError, setDbError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    arfezApi
+      .listAgentReports()
+      .then((res) => {
+        if (!active) return;
+        setDbReports(res);
+        setDbError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setDbError(err instanceof Error ? err.message : 'Arşiv yüklenemedi');
+      });
+    return () => {
+      active = false;
+    };
+  }, [priorReports]);
 
   const reportMarkdown = useMemo(() => buildA0FullReport(priorReports), [priorReports]);
 
@@ -42,7 +63,7 @@ export function ReportTab({ priorReports }: ReportTabProps) {
             {SESSION_MANIFEST.target_report_file}
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            PROMPT_GOOGLE_AI_3.md §7 uyumlu tam A0 raporu · Gerçek portföy, 40 sembol ön-kapı denetimi ve 3 katmanlı kilit tablosu
+            prompts/PROMPT_A0.md uyumlu tam A0 raporu · Gerçek portföy, 40 sembol ön-kapı denetimi ve 3 katmanlı kilit tablosu
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -112,6 +133,35 @@ export function ReportTab({ priorReports }: ReportTabProps) {
             PROMPT_MANIFEST.json
           </a>
         </div>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-md p-4 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold text-slate-900">
+            DB Rapor Arşivi (/api/agents/reports)
+          </h3>
+          <span className="text-xs font-mono text-slate-500">
+            {dbReports ? `${dbReports.count} kayıt` : `çevrimdışı (${dbError ?? 'yükleniyor'})`}
+          </span>
+        </div>
+        {dbReports && dbReports.reports.length > 0 ? (
+          <ul className="divide-y divide-slate-200 text-xs font-mono">
+            {dbReports.reports.map((rep) => (
+              <li key={rep.report_id} className="py-1.5 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-slate-900">{rep.report_filename}</span>
+                <span className="text-slate-500">
+                  {rep.agent_id} · {rep.workflow_mode} · sha256:{rep.content_sha256.slice(0, 10)}…
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-xs text-slate-600">
+            {dbReports
+              ? 'Veritabanında henüz arşivlenmiş ajan raporu bulunmuyor.'
+              : 'Backend çevrimdışı olduğundan DB arşivi görüntülenemiyor.'}
+          </p>
+        )}
       </div>
 
       <pre className="bg-slate-950 text-slate-100 rounded-md p-5 text-xs font-mono leading-relaxed overflow-x-auto max-h-[680px] overflow-y-auto whitespace-pre-wrap">

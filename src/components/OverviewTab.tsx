@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react';
+import { arfezApi, HealthResponse, PaperGateResponse, PortfolioSummaryResponse } from '../api/arfezApi';
 import { PORTFOLIO_ANOMALIES, PORTFOLIO_SNAPSHOT, SESSION_MANIFEST, WATCHLIST_40 } from '../data/arfezSession';
 
 interface OverviewTabProps {
@@ -6,6 +8,30 @@ interface OverviewTabProps {
 }
 
 export function OverviewTab({ onOpenWatchlist, onOpenDispatch }: OverviewTabProps) {
+  const [livePortfolio, setLivePortfolio] = useState<PortfolioSummaryResponse | null>(null);
+  const [livePaperGate, setLivePaperGate] = useState<PaperGateResponse | null>(null);
+  const [liveHealth, setLiveHealth] = useState<HealthResponse | null>(null);
+  const [apiError, setApiError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([arfezApi.getPortfolio(), arfezApi.getPaperGate(), arfezApi.getHealth()])
+      .then(([port, gate, health]) => {
+        if (!active) return;
+        setLivePortfolio(port);
+        setLivePaperGate(gate);
+        setLiveHealth(health);
+        setApiError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setApiError(err instanceof Error ? err.message : 'Backend API erişilemiyor');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const p = PORTFOLIO_SNAPSHOT;
   const cashPct = (p.cashUsd / p.totalValueUsd) * 100;
   const googlPct = (p.googl.totalValueUsd / p.totalValueUsd) * 100;
@@ -15,6 +41,35 @@ export function OverviewTab({ onOpenWatchlist, onOpenDispatch }: OverviewTabProp
 
   return (
     <div className="space-y-8">
+      {/* Live Backend Ledger Connection Summary */}
+      <section className="bg-white border border-slate-200 rounded-lg px-5 py-4">
+        {livePortfolio && liveHealth && livePaperGate ? (
+          <div className="flex flex-wrap items-center justify-between gap-4 text-xs">
+            <div className="space-y-0.5">
+              <p className="font-semibold text-emerald-700">
+                Canlı Backend Bağlı · {liveHealth.stage}
+              </p>
+              <p className="text-slate-600 font-mono">
+                Defter: {livePortfolio.position_count} pozisyon · ${livePortfolio.cash_ledger_balance_usd.toFixed(2)} nakit ·{' '}
+                {livePortfolio.table_counts.order_intents ?? 0} niyet · {livePortfolio.table_counts.fill_ledger ?? 0} dolum ·{' '}
+                Audit Zinciri: {livePortfolio.audit_chain.valid ? 'GEÇERLİ' : 'HATALI'}
+              </p>
+            </div>
+            <div className="text-right font-mono text-slate-600">
+              <p>
+                Paper Gate: {livePaperGate.signal_count}/{livePaperGate.target_signals} sinyal
+              </p>
+              <p className="text-amber-700">
+                can_unlock_live: {String(livePaperGate.can_unlock_live)}
+              </p>
+            </div>
+          </div>
+        ) : (
+          <p className="text-xs text-slate-600">
+            Canlı backend API bağlantısı yok ({apiError ?? 'yükleniyor'}). Aşağıdaki değerler yerel oturum referans verisidir; canlı fiyat veya emir üretilmez.
+          </p>
+        )}
+      </section>
       {/* Authority & Gate Decision Notice */}
       <section className="bg-white border border-slate-200 rounded-lg p-6">
         <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-6">

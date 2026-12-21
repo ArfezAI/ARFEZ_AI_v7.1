@@ -1,8 +1,78 @@
+import { useEffect, useState } from 'react';
+import {
+  arfezApi,
+  ConfigLocksResponse,
+  ManifestVerificationResponse,
+  RotationStatusResponse,
+} from '../api/arfezApi';
 import { LOCK_ROWS, SESSION_MANIFEST, TEST_EVIDENCE_SUMMARY } from '../data/arfezSession';
 
 export function LocksEvidenceTab() {
+  const [locksData, setLocksData] = useState<ConfigLocksResponse | null>(null);
+  const [manifestData, setManifestData] = useState<ManifestVerificationResponse | null>(null);
+  const [rotationData, setRotationData] = useState<RotationStatusResponse | null>(null);
+  const [apiError, setApiError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([arfezApi.getConfigLocks(), arfezApi.getManifest(), arfezApi.getRotationStatus()])
+      .then(([locks, manifest, rotation]) => {
+        if (!active) return;
+        setLocksData(locks);
+        setManifestData(manifest);
+        setRotationData(rotation);
+        setApiError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setApiError(err instanceof Error ? err.message : 'Backend doğrulaması alınamadı');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   return (
     <div className="space-y-8">
+      {/* Live Config & Prompt Manifest Verification Strip */}
+      <section className="bg-white border border-slate-200 rounded-lg p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-slate-900">
+            Canlı Kilit ve Prompt Manifest Doğrulaması
+          </h2>
+          <span className="text-xs font-mono text-slate-500">
+            {locksData && manifestData
+              ? `config_hash: ${locksData.config_hash.slice(0, 14)}…`
+              : `çevrimdışı (${apiError ?? 'yükleniyor'})`}
+          </span>
+        </div>
+        {locksData && manifestData && rotationData ? (
+          <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono">
+            <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+              <p className="text-slate-500">Güvenlik Kilitleri</p>
+              <p className="text-emerald-700 font-semibold mt-1">
+                {Object.keys(locksData.immutable_security_locks).length}/8 aktif · live={String(locksData.live_execution_allowed)}
+              </p>
+            </div>
+            <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+              <p className="text-slate-500">Prompt Manifest SHA-256</p>
+              <p className={manifestData.all_prompt_hashes_verified ? 'text-emerald-700 font-semibold mt-1' : 'text-rose-700 font-semibold mt-1'}>
+                {manifestData.checks.filter((c) => c.sha256_match).length}/{manifestData.checks.length} eşleşti
+              </p>
+            </div>
+            <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+              <p className="text-slate-500">Sermaye Rotasyonu</p>
+              <p className="text-amber-700 font-semibold mt-1">
+                {rotationData.status} (enable={String(rotationData.enable_capital_rotation)})
+              </p>
+            </div>
+          </div>
+        ) : (
+          <p className="mt-2 text-xs text-slate-600">
+            Backend API çevrimdışı olduğundan canlı kilit doğrulaması yapılamadı; aşağıdaki tablo yerel şartname referansını gösterir.
+          </p>
+        )}
+      </section>
       {/* Three-layer locks table */}
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200">

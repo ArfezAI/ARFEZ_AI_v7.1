@@ -122,7 +122,7 @@ export function buildA0FullReport(priorReports: Partial<Record<AgentId, string>>
 - **Oturum & Analiz Kimliği:** \`session_id = ${SESSION_MANIFEST.session_id}\` · \`analysis_id = ${SESSION_MANIFEST.analysis_id}\`
 - **Zaman & Kesit Alanları:** \`report_date_trt = ${SESSION_MANIFEST.report_date_trt}\` · \`asof_date = ${SESSION_MANIFEST.asof_date}\` · \`decision_time_utc = ${SESSION_MANIFEST.decision_time_utc}\`
 - **Kanonik Şartname:** \`${SESSION_MANIFEST.canonical_spec_version}\` *(Öncelik 2 — yerel salt okunur; SHA-256: \`${SESSION_MANIFEST.canonical_spec_sha256}\`)*
-- **Aktif A0 Promptu:** GitHub \`main/PROMPT_GOOGLE_AI_3.md\` *(534 satır · SHA-256: \`${SESSION_MANIFEST.prompt_github_sha256}\` — yerel 378 satırlık kopyadan güncel)*
+- **Aktif A0 Promptu:** \`prompts/PROMPT_A0.md\` *(SHA-256 doğrulaması: \`prompts/PROMPT_MANIFEST.json\` · referans hash: \`${SESSION_MANIFEST.prompt_github_sha256}\`)*
 - **İş Akışı Durumu (\`Workflow Status\`):** \`${workflowStatus}\` *(Alınan uzman raporları: ${receivedAgents.length ? receivedAgents.join(', ') : 'YOK'} · Eksik çekirdek raporlar: ${missingCore.length ? missingCore.join(', ') : 'YOK'})*
 
 > **KRİTİK YETKİ UYARISI (Bölüm 88.1 & §1-B):** Kullanıcı "mantıklı olan alım sinyali veren varsa aldırt" talebinde bulunmuştur. Ancak \`LIVE_EXECUTION_ALLOWED = false\`, \`AUTO_EXECUTE_DEFAULT = false\` kilitlidir ve **A0 — Google AI_3 kendi başına \`AL / SAT / HOLD / WATCH / TRIM / EXIT\` kararı üretmez.** Gerçek 252G OHLCV, 20G ADV ($20M), NBBO spread, bilanço takvimi ve \`A1 → A2 → A3 → A4 → A5\` uzman raporları olmadan alım yapılması **şartname ihlalidir (\`WAIT("DATA_QUALITY")\`)**.

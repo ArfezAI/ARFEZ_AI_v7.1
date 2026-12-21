@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
-import { Check, Copy, Download, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Check, Copy, Database, Download, Trash2 } from 'lucide-react';
+import { arfezApi, DispatchPacketResponse } from '../api/arfezApi';
 import { AGENT_PIPELINE, AgentId } from '../data/arfezSession';
 import { buildAgentEnvelope } from '../utils/dispatchBuilder';
 
@@ -11,6 +12,9 @@ interface DispatchTabProps {
 export function DispatchTab({ priorReports, onUpdateReport }: DispatchTabProps) {
   const [selectedAgent, setSelectedAgent] = useState<AgentId>('A1');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [dispatchPacket, setDispatchPacket] = useState<DispatchPacketResponse | null>(null);
+  const [archiveMessage, setArchiveMessage] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   const meta = useMemo(
     () => AGENT_PIPELINE.find((a) => a.id === selectedAgent)!,
@@ -23,6 +27,50 @@ export function DispatchTab({ priorReports, onUpdateReport }: DispatchTabProps) 
   );
 
   const savedContent = priorReports[selectedAgent] ?? '';
+
+  useEffect(() => {
+    let active = true;
+    arfezApi
+      .buildDispatchPacket({
+        agent_id: selectedAgent,
+        workflow_mode: 'MOD_2_INVESTMENT_ANALYSIS',
+        date_utc: '20261221',
+        a0_phase: 'DISPATCH',
+      })
+      .then((res) => {
+        if (active) setDispatchPacket(res);
+      })
+      .catch(() => {
+        if (active) setDispatchPacket(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedAgent]);
+
+  const handleArchiveToDb = async () => {
+    if (!savedContent.trim()) return;
+    setSaving(true);
+    setArchiveMessage(null);
+    const filename =
+      dispatchPacket?.expected_output_filename ??
+      `20261221_${selectedAgent}_REPORT.md`;
+    try {
+      const res = await arfezApi.archiveAgentReport({
+        agent_id: selectedAgent,
+        workflow_mode: 'MOD_2_INVESTMENT_ANALYSIS',
+        report_filename: filename,
+        content_markdown: savedContent,
+      });
+      setArchiveMessage(`DB arşivlendi (${res.status}) · SHA-256: ${res.content_sha256.slice(0, 12)}…`);
+    } catch (err) {
+      setArchiveMessage(
+        `DB kayıt başarısız (çevrimdışı taslak korundu): ${err instanceof Error ? err.message : 'hata'}`
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleCopy = async () => {
     try {
@@ -39,7 +87,7 @@ export function DispatchTab({ priorReports, onUpdateReport }: DispatchTabProps) 
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `ENVELOPE_${selectedAgent}_21122026.md`;
+    link.download = `20261221_${selectedAgent}_ENVELOPE.md`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -165,17 +213,33 @@ export function DispatchTab({ priorReports, onUpdateReport }: DispatchTabProps) 
                 {meta.id} oturumundan dönen <span className="font-mono">{meta.targetFile}</span> içeriğini buraya yapıştırın; sonraki uzman zarflarına otomatik eklenecek ve <span className="font-mono">MISSING_INPUT_REPORT</span> uyarısı kalkacaktır.
               </p>
             </div>
-            {savedContent.trim().length > 0 && (
-              <button
-                type="button"
-                onClick={() => onUpdateReport(selectedAgent, '')}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-rose-700 bg-white border border-rose-200 rounded-md hover:bg-rose-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Temizle
-              </button>
-            )}
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={saving || savedContent.trim().length === 0}
+                  onClick={handleArchiveToDb}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-md hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  {saving ? 'Kaydediliyor...' : 'DB Arşivine Kaydet'}
+                </button>
+                {savedContent.trim().length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdateReport(selectedAgent, '')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-rose-700 bg-white border border-rose-200 rounded-md hover:bg-rose-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Temizle
+                  </button>
+                )}
+              </div>
           </div>
+          {dispatchPacket && (
+            <p className="text-xs font-mono text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md px-3 py-2">
+              Prompt SHA-256 doğrulandı: {dispatchPacket.verified_prompt.prompt_sha256.slice(0, 16)}… · Standart çıktı: {dispatchPacket.expected_output_filename}
+            </p>
+          )}
           <textarea
             value={savedContent}
             onChange={(e) => onUpdateReport(selectedAgent, e.target.value)}
@@ -183,16 +247,19 @@ export function DispatchTab({ priorReports, onUpdateReport }: DispatchTabProps) 
             placeholder={`${meta.targetFile} rapor içeriğini buraya yapıştırın...`}
             className="w-full p-3 text-xs font-mono bg-slate-50 border border-slate-300 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/20 focus:border-slate-500"
           />
-          <p className="text-xs text-slate-500">
-            Durum:{' '}
-            {savedContent.trim().length > 0 ? (
-              <span className="text-emerald-700 font-medium">
-                Kayıtlı ({savedContent.trim().length.toLocaleString('tr-TR')} karakter — tarayıcıda saklanır)
-              </span>
-            ) : (
-              <span className="text-amber-700 font-medium">Henüz rapor eklenmedi (MISSING_INPUT_REPORT: {meta.id})</span>
-            )}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+            <span>
+              Durum:{' '}
+              {savedContent.trim().length > 0 ? (
+                <span className="text-emerald-700 font-medium">
+                  Hazır ({savedContent.trim().length.toLocaleString('tr-TR')} karakter)
+                </span>
+              ) : (
+                <span className="text-amber-700 font-medium">Henüz rapor eklenmedi (MISSING_INPUT_REPORT: {meta.id})</span>
+              )}
+            </span>
+            {archiveMessage && <span className="font-mono text-slate-700">{archiveMessage}</span>}
+          </div>
         </section>
       </div>
     </div>

@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
+import { arfezApi, DataProvidersResponse } from '../api/arfezApi';
 import { PORTFOLIO_SNAPSHOT, WATCHLIST_40 } from '../data/arfezSession';
 
 type FilterMode = 'ALL' | 'FAIL_PRICE' | 'ETF' | 'OVER_7PCT' | 'NASDAQ' | 'NYSE_OTHER';
@@ -7,6 +8,26 @@ type FilterMode = 'ALL' | 'FAIL_PRICE' | 'ETF' | 'OVER_7PCT' | 'NASDAQ' | 'NYSE_
 export function WatchlistTab() {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<FilterMode>('ALL');
+  const [providersData, setProvidersData] = useState<DataProvidersResponse | null>(null);
+  const [providersError, setProvidersError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    arfezApi
+      .getDataProviders()
+      .then((res) => {
+        if (!active) return;
+        setProvidersData(res);
+        setProvidersError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setProvidersError(err instanceof Error ? err.message : 'Sağlayıcı durumu alınamadı');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const counts = useMemo(() => {
     return {
@@ -69,6 +90,47 @@ export function WatchlistTab() {
           <p className="mt-2 text-xl font-semibold font-mono tabular-nums text-amber-700">{counts.OVER_7PCT} sembol</p>
           <p className="mt-1 text-xs font-mono text-slate-600">MU · CLS · ITT · COF · CRM</p>
         </div>
+      </section>
+
+      {/* Live Data Provider Readiness Panel */}
+      <section className="bg-white border border-slate-200 rounded-lg p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <h2 className="text-sm font-semibold text-slate-900">
+            Canlı Veri Sağlayıcı Adaptör Durumu (/api/data/providers)
+          </h2>
+          <span className="text-xs font-mono text-slate-500">
+            {providersData
+              ? `live_feeds_verified: ${String(providersData.live_feeds_verified)}`
+              : `çevrimdışı (${providersError ?? 'yükleniyor'})`}
+          </span>
+        </div>
+        {providersData ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
+            {providersData.providers.map((prov) => (
+              <div key={prov.provider_name} className="border border-slate-200 rounded-md px-3 py-2 bg-slate-50">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-semibold text-slate-900">{prov.provider_name}</span>
+                  <span
+                    className={`font-mono ${
+                      prov.status === 'LICENSE_BLOCKED'
+                        ? 'text-rose-700'
+                        : prov.configured
+                        ? 'text-amber-700'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {prov.status}
+                  </span>
+                </div>
+                <p className="text-slate-600 mt-1 leading-snug">{prov.detail}</p>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-xs text-slate-600">
+            Backend çevrimdışı olduğundan canlı sağlayıcı durumu alınamadı; tüm piyasa alanları güvenli biçimde DATA_UNAVAILABLE kalır.
+          </p>
+        )}
       </section>
 
       {/* Search & Filter Controls + Table */}
