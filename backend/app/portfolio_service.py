@@ -135,6 +135,9 @@ class PortfolioLedgerService:
         self._repo.upsert_position(pos)
         return {"status": "POSITION_SAVED", "position": pos_to_dict(pos)}
 
+    def save_canonical_snapshot(self, snapshot_dict: Dict[str, Any]) -> Dict[str, Any]:
+        return self._repo.save_canonical_snapshot(snapshot_dict)
+
     def record_forecast(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self._repo.record_forecast(payload)
 

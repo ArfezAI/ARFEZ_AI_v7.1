@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from arfez.core.pipeline import PortfolioCoordinator
 from arfez.core.portfolio_state_store import PositionState
+from arfez.core.risk_math_engines import KillSwitchEngine, KillSwitchState, VarEsEngine
 from arfez.core.sell_engine import SatDecision, SellEngine
 from backend.app.buy_scanner import BuyScannerService
 from backend.app.contracts import (
@@ -80,8 +81,19 @@ def _sat_decision_to_dict(dec: SatDecision) -> Dict[str, Any]:
     }
 
 
+_KILL_SWITCH_SEVERITY = {
+    "NORMAL": 0,
+    "WARNING": 1,
+    "THROTTLE": 2,
+    "RECOVERING": 2,
+    "HARD_STOP": 3,
+    "HALT": 3,
+    "LATCHED": 3,
+}
+
+
 class UnifiedCycleService:
-    """Runs AL scanner + SAT SellEngine + PortfolioCoordinator on ONE CanonicalSnapshot."""
+    """Runs AL scanner + SAT SellEngine + Risk Engines + PortfolioCoordinator on ONE CanonicalSnapshot."""
 
     def __init__(
         self,
@@ -96,6 +108,79 @@ class UnifiedCycleService:
         self._prompt_manifest_version = prompt_manifest_version
         self._buy_scanner = BuyScannerService(cfg)
         self._sell_engine = SellEngine(cfg)
+        risk_cfg = cfg.get("risk", {})
+        self._var_engine = VarEsEngine(
+            window_days=int(risk_cfg.get("VAR_WINDOW_DAYS", 252)),
+            var_95_limit=float(risk_cfg.get("VAR_95_DAILY_LIMIT", 0.025)),
+            var_99_limit=float(risk_cfg.get("VAR_99_DAILY_LIMIT", 0.040)),
+        )
+        p7 = (
+            cfg.get("sat", {})
+            .get("v7_draft_proposals_pending_owner_approval", {})
+            .get("priority_7_pending_owner_approval", {})
+        )
+        self._var_sign_convention: Optional[str] = p7.get("VAR_LOSS_SIGN_CONVENTION")
+        self._var_segmented: Optional[bool] = p7.get("VAR_SEGMENTED_BY_BOOK")
+        self._ks_engine = KillSwitchEngine(cfg.get("kill_switch", {}))
+
+    def _evaluate_var_es(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        losses = payload.get("daily_losses", [])
+        if not isinstance(losses, list):
+            raise ValueError("var_es.daily_losses must be a list")
+        sign_conv = payload.get("loss_sign_convention", self._var_sign_convention)
+        seg = payload.get("segmented_by_book", self._var_segmented)
+        report = self._var_engine.evaluate(
+            daily_losses=[float(x) for x in losses],
+            loss_sign_convention=sign_conv,
+            book_losses=payload.get("book_losses"),
+            segmented_by_book=seg,
+        )
+        return {
+            "status": report.status,
+            "reason_code": report.reason_code,
+            "var_95": report.var_95,
+            "es_95": report.es_95,
+            "var_99": report.var_99,
+            "es_99": report.es_99,
+            "var_breach": report.var_breach,
+            "parametric_var_included_in_trigger": report.parametric_var_included_in_trigger,
+            "small_sample_99_warning": report.small_sample_99_warning,
+            "tail_count_95": report.tail_count_95,
+            "tail_count_99": report.tail_count_99,
+            "odr14_config_lock": self._var_sign_convention is None,
+        }
+
+    def _evaluate_kill_switch(self, payload: Dict[str, Any], eval_dt: datetime) -> Dict[str, Any]:
+        st_in = payload.get("state") or {}
+        state = KillSwitchState(
+            status=str(st_in.get("status", "NORMAL")),
+            latched_at=_parse_utc_dt(st_in["latched_at"], eval_dt) if st_in.get("latched_at") else None,
+            clean_consecutive_cycles=int(st_in.get("clean_consecutive_cycles", 0)),
+            recovering_clean_days=int(st_in.get("recovering_clean_days", 0)),
+            measurement_week_id=st_in.get("measurement_week_id"),
+            last_reason=str(st_in.get("last_reason", "INIT")),
+        )
+        now = _parse_utc_dt(payload.get("now_utc"), eval_dt)
+        updated = self._ks_engine.evaluate_cycle(
+            state=state,
+            now=now,
+            daily_pnl_pct=float(payload["daily_pnl_pct"]),
+            drawdown_pct=float(payload["drawdown_pct"]),
+            weekly_pnl_pct=float(payload.get("weekly_pnl_pct", 0.0)),
+            measurement_week_id=str(payload.get("measurement_week_id", now.strftime("%Y-W%W"))),
+            is_trading_day_open_after_latch=bool(payload.get("is_trading_day_open_after_latch", False)),
+            portfolio_reconciled=bool(payload.get("portfolio_reconciled", False)),
+            authorized_reset_approved=bool(payload.get("authorized_reset_approved", False)),
+        )
+        return {
+            "status": updated.status,
+            "last_reason": updated.last_reason,
+            "latched_at": updated.latched_at.isoformat() if updated.latched_at else None,
+            "clean_consecutive_cycles": updated.clean_consecutive_cycles,
+            "recovering_clean_days": updated.recovering_clean_days,
+            "measurement_week_id": updated.measurement_week_id,
+            "calendar_reset": False,
+        }
 
     def run_cycle(
         self,
@@ -107,10 +192,24 @@ class UnifiedCycleService:
         kill_switch_state: str = "NORMAL",
         equity_usd: Optional[float] = None,
         now_utc: Optional[datetime] = None,
+        var_es_payload: Optional[Dict[str, Any]] = None,
+        kill_switch_payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         eval_dt = now_utc or datetime.now(timezone.utc)
         if eval_dt.tzinfo is None:
             eval_dt = eval_dt.replace(tzinfo=timezone.utc)
+
+        # Evaluate risk engines BEFORE AL/SAT coordination (fail-safe to stricter kill switch state)
+        var_es_result: Optional[Dict[str, Any]] = None
+        ks_result: Optional[Dict[str, Any]] = None
+        effective_ks_state = str(kill_switch_state or "NORMAL").strip().upper()
+        if var_es_payload is not None:
+            var_es_result = self._evaluate_var_es(var_es_payload)
+        if kill_switch_payload is not None:
+            ks_result = self._evaluate_kill_switch(kill_switch_payload, eval_dt)
+            computed_ks = str(ks_result["status"]).strip().upper()
+            if _KILL_SWITCH_SEVERITY.get(computed_ks, 3) > _KILL_SWITCH_SEVERITY.get(effective_ks_state, 0):
+                effective_ks_state = computed_ks
 
         cand_map = {k.strip().upper(): v for k, v in (candidates_by_symbol or {}).items()}
         pos_map = {k.strip().upper(): v for k, v in (positions_by_symbol or {}).items()}
@@ -134,7 +233,7 @@ class UnifiedCycleService:
                     snapshot=snapshot,
                     symbol=sym,
                     candidate_data=cand_map[sym],
-                    kill_switch_state=kill_switch_state,
+                    kill_switch_state=effective_ks_state,
                     equity_usd=equity_usd,
                 )
                 al_action = str(al_result["al_action"])
@@ -171,7 +270,7 @@ class UnifiedCycleService:
                     # Fail-closed quarantine signal into SellEngine
                     raw_md["quality_status"] = "INVALID"
 
-                sat_decision = self._sell_engine.evaluate(pos, raw_md, kill_switch_state, eval_dt)
+                sat_decision = self._sell_engine.evaluate(pos, raw_md, effective_ks_state, eval_dt)
                 sat_dict = _sat_decision_to_dict(sat_decision)
 
             # 3. Canonical SAT > AL + Phase-1 pyramiding lock coordination
@@ -200,6 +299,12 @@ class UnifiedCycleService:
                     "reason_code": coord.reason_code,
                     "reason_codes": coord.reason_codes,
                     "has_open_position": coord.has_open_position,
+                },
+                "risk": {
+                    "effective_kill_switch_state": effective_ks_state,
+                    "var_es_status": var_es_result["status"] if var_es_result else None,
+                    "var_breach": var_es_result["var_breach"] if var_es_result else None,
+                    "calendar_reset": False,
                 },
             }
 
@@ -236,7 +341,11 @@ class UnifiedCycleService:
             "asof_date": snapshot.asof_date,
             "data_snapshot_sha256": snapshot.data_snapshot_sha256,
             "config_hash": self._config_hash,
-            "kill_switch_state": kill_switch_state,
+            "kill_switch_state": effective_ks_state,
+            "risk_evaluation": {
+                "var_es": var_es_result,
+                "kill_switch": ks_result,
+            },
             "execution_mode": "DRY_RUN_RECOMMENDATION_ONLY",
             "live_execution_allowed": False,
             "auto_order_sent": False,

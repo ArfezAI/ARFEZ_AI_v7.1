@@ -28,13 +28,18 @@ export function DispatchTab({ priorReports, onUpdateReport }: DispatchTabProps) 
 
   const savedContent = priorReports[selectedAgent] ?? '';
 
+  const todayUtc = useMemo(
+    () => new Date().toISOString().slice(0, 10).replace(/-/g, ''),
+    []
+  );
+
   useEffect(() => {
     let active = true;
     arfezApi
       .buildDispatchPacket({
         agent_id: selectedAgent,
         workflow_mode: 'MOD_2_INVESTMENT_ANALYSIS',
-        date_utc: '20261221',
+        date_utc: todayUtc,
         a0_phase: 'DISPATCH',
       })
       .then((res) => {
@@ -46,7 +51,7 @@ export function DispatchTab({ priorReports, onUpdateReport }: DispatchTabProps) 
     return () => {
       active = false;
     };
-  }, [selectedAgent]);
+  }, [selectedAgent, todayUtc]);
 
   const handleArchiveToDb = async () => {
     if (!savedContent.trim()) return;
@@ -54,7 +59,7 @@ export function DispatchTab({ priorReports, onUpdateReport }: DispatchTabProps) 
     setArchiveMessage(null);
     const filename =
       dispatchPacket?.expected_output_filename ??
-      `20261221_${selectedAgent}_REPORT.md`;
+      `${todayUtc}_${selectedAgent}_REPORT.md`;
     try {
       const res = await arfezApi.archiveAgentReport({
         agent_id: selectedAgent,

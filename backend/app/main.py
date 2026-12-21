@@ -8,28 +8,63 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend.app.contracts import ContractValidationError
 from backend.app.db.config import DatabaseUnavailableError
+from backend.app.security import (
+    SlidingWindowRateLimiter,
+    authenticate_and_authorize,
+    load_security_config,
+)
 from backend.app.services import ArfezStage1Service
+
+security_config = load_security_config()
+rate_limiter = SlidingWindowRateLimiter(security_config.rate_limit_per_min)
 
 app = FastAPI(
     title="ARFEZ AI v7.1 API",
-    version="0.9.0-task1-postgres",
+    version="0.9.1-closure-k1-k6",
     description="Modular backend wrapping canonical arfez_repo/ core modules. LIVE_EXECUTION_ALLOWED=false.",
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=list(security_config.allowed_origins),
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
 
 service = ArfezStage1Service()
+
+
+@app.middleware("http")
+async def arfez_security_middleware(request: Request, call_next: Any) -> Any:
+    client_ip = request.client.host if request.client else "unknown"
+    allowed_rate, retry_after = rate_limiter.allow(client_ip)
+    if not allowed_rate:
+        return JSONResponse(
+            status_code=429,
+            content={"error": "RATE_LIMIT_EXCEEDED", "detail": "Too many requests; slow down."},
+            headers={"Retry-After": str(retry_after)},
+        )
+    allowed_auth, status_code, err_code, detail = authenticate_and_authorize(
+        security_config,
+        request.method,
+        request.url.path,
+        request.headers.get("authorization"),
+    )
+    if not allowed_auth:
+        hdrs = {"WWW-Authenticate": "Bearer"} if status_code == 401 else None
+        return JSONResponse(status_code=status_code, content={"error": err_code, "detail": detail}, headers=hdrs)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 @app.exception_handler(DatabaseUnavailableError)
@@ -79,6 +114,16 @@ def canonical_validate(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         return service.validate_canonical_snapshot(payload)
     except ContractValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/data/canonical/save")
+def canonical_save(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.save_canonical_snapshot(payload)
+    except ContractValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/data/pit-check")

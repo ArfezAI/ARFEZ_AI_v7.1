@@ -71,18 +71,20 @@ class ArfezStage1Service:
                 database_url=database_url,
                 auto_migrate=auto_migrate,
             )
-            if self._portfolio.is_sqlite and self._portfolio._store is not None:
-                self._evaluation = EvaluationAndPaperService(
-                    conn=self._portfolio._store.conn,
-                    lock=self._portfolio._lock,
-                    cfg=self._bundle.raw,
-                )
-                self._agent_archive = AgentReportArchiveService(
-                    conn=self._portfolio._store.conn,
-                    lock=self._portfolio._lock,
-                    prompts_dir=PROMPTS_DIR,
-                    manifest_path=MANIFEST_PATH,
-                )
+            sqlite_conn = self._portfolio._store.conn if self._portfolio._store is not None else None
+            self._evaluation = EvaluationAndPaperService(
+                conn=sqlite_conn,
+                lock=self._portfolio._lock,
+                cfg=self._bundle.raw,
+                db_adapter=self._portfolio.adapter,
+            )
+            self._agent_archive = AgentReportArchiveService(
+                conn=sqlite_conn,
+                lock=self._portfolio._lock,
+                prompts_dir=PROMPTS_DIR,
+                manifest_path=MANIFEST_PATH,
+                db_adapter=self._portfolio.adapter,
+            )
         except DatabaseUnavailableError as exc:
             # Strict fail-closed policy: NEVER fall back to SQLite ':memory:'.
             self._degraded_reason = str(exc)
@@ -101,20 +103,12 @@ class ArfezStage1Service:
 
     def _require_evaluation(self) -> EvaluationAndPaperService:
         if self._evaluation is None:
-            if self._degraded_reason:
-                raise DatabaseUnavailableError(self._degraded_reason)
-            raise DatabaseUnavailableError(
-                "DEGRADED_HALT: PostgreSQL adapter for EvaluationAndPaperService is pending Task 1 follow-up."
-            )
+            raise DatabaseUnavailableError(self._degraded_reason or "DEGRADED_HALT: Evaluation service unavailable")
         return self._evaluation
 
     def _require_agent_archive(self) -> AgentReportArchiveService:
         if self._agent_archive is None:
-            if self._degraded_reason:
-                raise DatabaseUnavailableError(self._degraded_reason)
-            raise DatabaseUnavailableError(
-                "DEGRADED_HALT: PostgreSQL adapter for AgentReportArchiveService is pending Task 1 follow-up."
-            )
+            raise DatabaseUnavailableError(self._degraded_reason or "DEGRADED_HALT: Agent archive service unavailable")
         return self._agent_archive
 
     def get_health(self) -> Dict[str, Any]:
@@ -253,6 +247,13 @@ class ArfezStage1Service:
             "snapshot": snapshot.to_dict(),
         }
 
+    def save_canonical_snapshot(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        snap_payload = payload.get("snapshot", payload)
+        if not isinstance(snap_payload, dict):
+            raise ValueError("snapshot payload must be a JSON object")
+        snapshot = CanonicalSnapshot.from_payload(snap_payload)
+        return self._require_portfolio().save_canonical_snapshot(snapshot.to_dict())
+
     def run_pit_check(self, packet: Dict[str, Any], stale_threshold_hours: float = 24.0) -> Dict[str, Any]:
         result = pit_guard.validate_central_data_packet(
             packet,
@@ -320,7 +321,7 @@ class ArfezStage1Service:
             raise ValueError("snapshot object is required")
         snapshot = CanonicalSnapshot.from_payload(snap_payload)
         equity = payload.get("equity_usd")
-        return self._cycle_service.run_cycle(
+        result = self._cycle_service.run_cycle(
             snapshot=snapshot,
             candidates_by_symbol=payload.get("candidates_by_symbol"),
             positions_by_symbol=payload.get("positions_by_symbol"),
@@ -328,7 +329,21 @@ class ArfezStage1Service:
             cooldown_symbols=payload.get("cooldown_symbols"),
             kill_switch_state=str(payload.get("kill_switch_state", "NORMAL")),
             equity_usd=float(equity) if equity is not None else None,
+            var_es_payload=payload.get("var_es") if isinstance(payload.get("var_es"), dict) else None,
+            kill_switch_payload=payload.get("kill_switch") if isinstance(payload.get("kill_switch"), dict) else None,
         )
+        if bool(payload.get("persist_decisions", False)):
+            portfolio = self._require_portfolio()
+            snap_res = portfolio.save_canonical_snapshot(snapshot.to_dict())
+            decision_ids: List[str] = []
+            for env in result.get("decision_envelopes", []):
+                dec_res = portfolio.record_decision_snapshot(env)
+                decision_ids.append(str(dec_res["decision_id"]))
+            result["persisted"] = {
+                "snapshot": snap_res,
+                "decision_ids": decision_ids,
+            }
+        return result
 
     def get_portfolio(self) -> Dict[str, Any]:
         return self._require_portfolio().get_portfolio_summary()

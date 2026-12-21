@@ -21,9 +21,13 @@ ARFEZ_AI_v7.1/
 ├── backend/                     # Modüler Python API katmanı (arfez_repo çekirdeğini sarmalar)
 │   ├── app/                     #   contracts, data_assembler, buy_scanner, cycle_service,
 │   │                            #   portfolio_service, evaluation_service, agent_archive_service,
+│   │                            #   security.py (Bearer/RBAC/CORS/rate-limit), db/, ops/,
 │   │                            #   providers/, services.py, http_server.py, main.py (FastAPI)
-│   ├── migrations/              #   0001_arfez_v71_postgres_schema.sql (PostgreSQL 15+ DDL)
-│   └── tests/                   #   Aşama 1–6 entegrasyon testleri (32/32 OK)
+│   ├── migrations/              #   0001 (şema), 0002 (parity/indeks), 0003 (7/24 jobs & ops)
+│   ├── Dockerfile               #   Üretim/gölge non-root konteyner imajı
+│   └── tests/                   #   Aşama 1–6 + Görev 1 + K-1..K-6 (50 OK, 1 canlı PG skipped)
+├── docker-compose.yml           # postgres:15 + migrate + api + worker (restart: unless-stopped)
+├── ops/                         # windows_start_arfez.ps1, backup_postgres.sh
 ├── public/downloads/            # İndirilebilir paketler (P0 ZIP, arfez_repo ZIP, manifest, rapor)
 ├── arfez_repo/                  # TEK kanonik Python motoru (salt okunur çekirdek)
 │   ├── arfez/core/              #   13 çekirdek modül (sell, risk, pit, gates, pipeline, vb.)
@@ -35,6 +39,7 @@ ARFEZ_AI_v7.1/
 │   └── PROMPT_A0..A5.md, PROMPT_GITHUB.md, PROMPT_GITHUB_2.md
 └── docs/                        # Dokümantasyon, kabul listesi ve tarihsel arşiv
     ├── TECHNICAL_ARCHITECTURE_AND_GAP_PLAN.md
+    ├── ALWAYS_ON_24_7_ARCHITECTURE.md
     ├── STAGE8_ACCEPTANCE_CHECKLIST.md
     ├── APP_BUILD_ROADMAP.md
     ├── 20261221_P0_REPAIR_FINAL_REPORT.md
@@ -54,6 +59,10 @@ python3 -m backend.app.http_server
 
 # FastAPI + uvicorn kurulu üretim/staging ortamında:
 # uvicorn backend.app.main:app --host 0.0.0.0 --port 8000
+
+# 7/24 PostgreSQL 15 + API + Worker (Docker Compose; .env gereklidir):
+# cp .env.example .env  # POSTGRES_PASSWORD, ARFEZ_API_TOKEN, ARFEZ_ADMIN_TOKEN doldurun
+# docker compose up -d --build
 ```
 
 ### 2. Web Arayüzü (React + Vite)
@@ -66,8 +75,8 @@ npm run build    # dist/ üretim derlemesi
 
 ### 3. Test ve Doğrulama Komutları
 ```bash
-# Backend Aşama 1–6 testleri (32/32 OK)
-python3 -m unittest backend/tests/test_stage1_backend.py backend/tests/test_stage2_providers.py backend/tests/test_stage3_cycle.py backend/tests/test_stage4_portfolio_risk.py backend/tests/test_stage5_evaluation_paper.py backend/tests/test_stage6_agent_archive.py -v
+# Backend test paketleri (50 geçti, 1 canlı PG testi skipped/NOT_VERIFIED)
+python3 -m unittest backend/tests/test_stage1_backend.py backend/tests/test_stage2_providers.py backend/tests/test_stage3_cycle.py backend/tests/test_stage4_portfolio_risk.py backend/tests/test_stage5_evaluation_paper.py backend/tests/test_stage6_agent_archive.py backend/tests/test_task1_postgres_persistence.py backend/tests/test_closure_k1_k6.py -v
 
 # Kanonik Python çekirdek testleri (104/105 OK · 1 bilinen ODR-03 farkı)
 (cd arfez_repo && python3 -m tests.run_all_tests)
@@ -77,9 +86,9 @@ python3 -m unittest backend/tests/test_stage1_backend.py backend/tests/test_stag
 
 ## Mevcut Sınırlar ve Dürüst Kapsam
 
-- **Doğrulanan kapsam:** Yerel Python 3.11 + SQLite simülasyonu, `backend/` testleri (`32/32`), `arfez_repo/` testleri (`104/105`), `prompts/` SHA-256 manifesti (`8/8`) ve React/TypeScript derlemesi (`npm run lint` + `npm run build`).
-- **Mevcut kısmi/eksik alanlar:** `PortfolioLedgerService` varsayılanı `:memory:` SQLite'tır (`ARFEZ_SQLITE_DB_PATH` verilmezse yeniden başlatmada veri kaybolur). `OverviewTab` ve `WatchlistTab` ana rakam/fiyat tablolarında hâlâ statik oturum verisi (`PORTFOLIO_SNAPSHOT` / `WATCHLIST_40`) gösterir.
-- **Dış gölge çalışma bekleyenler:** Canlı PostgreSQL 15+ adaptörü ve kurulumu (`backend/migrations/0001_arfez_v71_postgres_schema.sql`), lisanslı canlı piyasa veri akışları (SEC EDGAR, OHLCV, Haber, Makro, Analist, L1 NBBO), 7/24 `Scheduler/Worker/Watchdog` servisi (`EK-P`), HSM Ed25519 anahtar altyapısı, uzun süreli Paper Trading gölge çalışması ve uzak GitHub depo senkronizasyonu.
+- **Doğrulanan kapsam:** Yerel Python 3.11 + SQLite simülasyonu, `backend/` testleri (`50 OK / 1 skipped`), `arfez_repo/` testleri (`104/105`), `prompts/` SHA-256 manifesti (`8/8`), `ARFEZ_ENV=shadow` fail-closed `DEGRADED_HALT` / `503 AUTH_NOT_CONFIGURED` korumaları ve React/TypeScript derlemesi (`npm run lint` + `npm run build`).
+- **Kodlanan ancak dış ortam bekleyenler:** PostgreSQL 15+ adaptörü (`psycopg` v3 havuzu, `0001`–`0003` migration, `save_canonical_snapshot`, `CORRECTED`/`BUSTED` fill düzeltmesi), `security.py` (Bearer/RBAC/CORS allowlist/rate-limit), `ops/` (`JobScheduler`, `JobWorker`, `Watchdog`, `runner.py`) ve `docker-compose.yml` bu konteynerde canlı PostgreSQL/Docker olmadığından uçtan uca canlı olarak `NOT_VERIFIED` durumundadır.
+- **Kısmi/eksik kalanlar:** `OverviewTab` ve `WatchlistTab` ana rakam/fiyat tablolarında hâlâ referans oturum verisi (`PORTFOLIO_SNAPSHOT` / `WATCHLIST_40`) gösterir (sahte canlı fiyat üretilmemesi için). Dış veri sağlayıcı kimlik bilgileri (SEC EDGAR, OHLCV, Haber, Makro, Analist, lisanslı L1 NBBO), donanımsal HSM Ed25519, uzun süreli Paper Trading gölge çalışması ve uzak GitHub depo senkronizasyonu kullanıcı ortamında tamamlanmalıdır.
 
 ---
 

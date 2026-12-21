@@ -66,6 +66,8 @@ class PortfolioRepository(Protocol):
 
     def upsert_position(self, pos: PositionState) -> None: ...
 
+    def save_canonical_snapshot(self, snapshot_dict: Dict[str, Any]) -> Dict[str, Any]: ...
+
     def record_forecast(self, payload: Dict[str, Any]) -> Dict[str, Any]: ...
 
     def record_decision_snapshot(self, envelope: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -101,6 +103,39 @@ class SQLitePortfolioRepository:
 
     def init_schema(self) -> None:
         with self._adapter.transaction() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS canonical_snapshots (
+                    snapshot_id TEXT PRIMARY KEY,
+                    asof_date TEXT NOT NULL,
+                    data_snapshot_sha256 TEXT NOT NULL,
+                    record_count INTEGER NOT NULL CHECK (record_count > 0),
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS canonical_market_records (
+                    record_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    snapshot_id TEXT NOT NULL REFERENCES canonical_snapshots(snapshot_id) ON DELETE RESTRICT,
+                    symbol TEXT NOT NULL,
+                    currency TEXT NOT NULL,
+                    instrument_class TEXT,
+                    price_basis TEXT NOT NULL,
+                    value REAL NOT NULL CHECK (value > 0),
+                    asof_date TEXT NOT NULL,
+                    published_at TEXT NOT NULL,
+                    available_at TEXT NOT NULL,
+                    revision_no INTEGER NOT NULL CHECK (revision_no >= 1),
+                    source TEXT NOT NULL,
+                    data_type TEXT NOT NULL,
+                    quality_status TEXT NOT NULL,
+                    payload_sha256 TEXT NOT NULL,
+                    UNIQUE (snapshot_id, symbol, price_basis, revision_no)
+                )
+                """
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS forecasts (
@@ -151,6 +186,71 @@ class SQLitePortfolioRepository:
     def upsert_position(self, pos: PositionState) -> None:
         with self._lock:
             self._store.upsert(pos)
+
+    def save_canonical_snapshot(self, snapshot_dict: Dict[str, Any]) -> Dict[str, Any]:
+        snapshot_id = str(snapshot_dict["snapshot_id"]).strip()
+        asof_date = str(snapshot_dict["asof_date"]).strip()
+        sha = str(snapshot_dict["data_snapshot_sha256"]).strip()
+        records = list(snapshot_dict.get("records") or [])
+        if not snapshot_id or not asof_date or not sha or not records:
+            raise ValueError("snapshot_id, asof_date, data_snapshot_sha256, and non-empty records are required")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._adapter.transaction() as conn:
+            existing = conn.execute(
+                "SELECT data_snapshot_sha256, record_count FROM canonical_snapshots WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            if existing is not None:
+                if str(existing[0]) != sha:
+                    raise ValueError(
+                        f"Snapshot ID collision with different SHA-256 for {snapshot_id}: "
+                        f"existing={existing[0]} incoming={sha}"
+                    )
+                return {
+                    "status": "ALREADY_EXISTS",
+                    "snapshot_id": snapshot_id,
+                    "data_snapshot_sha256": sha,
+                    "record_count": int(existing[1]),
+                }
+            conn.execute(
+                """
+                INSERT INTO canonical_snapshots (snapshot_id, asof_date, data_snapshot_sha256, record_count, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (snapshot_id, asof_date, sha, len(records), now_iso),
+            )
+            for rec in records:
+                conn.execute(
+                    """
+                    INSERT INTO canonical_market_records (
+                        snapshot_id, symbol, currency, instrument_class, price_basis, value,
+                        asof_date, published_at, available_at, revision_no, source, data_type,
+                        quality_status, payload_sha256
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        snapshot_id,
+                        str(rec["symbol"]).strip().upper(),
+                        str(rec["currency"]).strip().upper(),
+                        rec.get("instrument_class"),
+                        str(rec["price_basis"]),
+                        float(rec["value"]),
+                        str(rec["asof_date"]),
+                        str(rec["published_at"]),
+                        str(rec["available_at"]),
+                        int(rec.get("revision_no", 1)),
+                        str(rec["source"]),
+                        str(rec["data_type"]),
+                        str(rec["quality_status"]),
+                        str(rec["payload_sha256"]),
+                    ),
+                )
+        return {
+            "status": "SNAPSHOT_SAVED",
+            "snapshot_id": snapshot_id,
+            "data_snapshot_sha256": sha,
+            "record_count": len(records),
+        }
 
     def record_forecast(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         fid = str(payload.get("forecast_id") or f"fc-{uuid.uuid4().hex[:12]}")
@@ -344,7 +444,15 @@ class SQLitePortfolioRepository:
             )
             counts = {
                 tbl: int(self._store.conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
-                for tbl in ("forecasts", "decision_snapshots", "order_intents", "fill_ledger", "cash_ledger", "audit_trail")
+                for tbl in (
+                    "canonical_snapshots",
+                    "forecasts",
+                    "decision_snapshots",
+                    "order_intents",
+                    "fill_ledger",
+                    "cash_ledger",
+                    "audit_trail",
+                )
             }
         return {
             "database_mode": self._adapter.config.database_mode_label,
@@ -353,6 +461,7 @@ class SQLitePortfolioRepository:
             "postgres_migration_files": [
                 "backend/migrations/0001_arfez_v71_postgres_schema.sql",
                 "backend/migrations/0002_arfez_v71_postgres_parity_and_indexes.sql",
+                "backend/migrations/0003_arfez_v71_jobs_and_ops.sql",
             ],
             "position_count": len(positions),
             "positions": positions,
@@ -528,6 +637,72 @@ class PostgresPortfolioRepository:
                     ),
                 )
 
+    def save_canonical_snapshot(self, snapshot_dict: Dict[str, Any]) -> Dict[str, Any]:
+        snapshot_id = str(snapshot_dict["snapshot_id"]).strip()
+        asof_date = str(snapshot_dict["asof_date"]).strip()
+        sha = str(snapshot_dict["data_snapshot_sha256"]).strip()
+        records = list(snapshot_dict.get("records") or [])
+        if not snapshot_id or not asof_date or not sha or not records:
+            raise ValueError("snapshot_id, asof_date, data_snapshot_sha256, and non-empty records are required")
+        with self._adapter.transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT data_snapshot_sha256, record_count FROM canonical_snapshots WHERE snapshot_id = %s",
+                    (snapshot_id,),
+                )
+                existing = cur.fetchone()
+                if existing is not None:
+                    if str(existing[0]) != sha:
+                        raise ValueError(
+                            f"Snapshot ID collision with different SHA-256 for {snapshot_id}: "
+                            f"existing={existing[0]} incoming={sha}"
+                        )
+                    return {
+                        "status": "ALREADY_EXISTS",
+                        "snapshot_id": snapshot_id,
+                        "data_snapshot_sha256": sha,
+                        "record_count": int(existing[1]),
+                    }
+                cur.execute(
+                    """
+                    INSERT INTO canonical_snapshots (snapshot_id, asof_date, data_snapshot_sha256, record_count)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (snapshot_id, asof_date, sha, len(records)),
+                )
+                for rec in records:
+                    cur.execute(
+                        """
+                        INSERT INTO canonical_market_records (
+                            snapshot_id, symbol, currency, instrument_class, price_basis, value,
+                            asof_date, published_at, available_at, revision_no, source, data_type,
+                            quality_status, payload_sha256
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            snapshot_id,
+                            str(rec["symbol"]).strip().upper(),
+                            str(rec["currency"]).strip().upper(),
+                            rec.get("instrument_class"),
+                            str(rec["price_basis"]),
+                            float(rec["value"]),
+                            str(rec["asof_date"]),
+                            parse_utc(rec["published_at"]),
+                            parse_utc(rec["available_at"]),
+                            int(rec.get("revision_no", 1)),
+                            str(rec["source"]),
+                            str(rec["data_type"]),
+                            str(rec["quality_status"]),
+                            str(rec["payload_sha256"]),
+                        ),
+                    )
+        return {
+            "status": "SNAPSHOT_SAVED",
+            "snapshot_id": snapshot_id,
+            "data_snapshot_sha256": sha,
+            "record_count": len(records),
+        }
+
     def record_forecast(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         fid = str(payload.get("forecast_id") or f"fc-{uuid.uuid4().hex[:12]}")
         with self._adapter.transaction() as conn:
@@ -660,7 +835,7 @@ class PostgresPortfolioRepository:
         return record_hash
 
     def apply_fill(self, payload: Dict[str, Any], sell_engine: SellEngine, rot_engine: RotationEngine) -> Dict[str, Any]:
-        """Atomic PostgreSQL fill processing with FOR UPDATE locks, idempotency, Golden Rule & audit chain."""
+        """Atomic PostgreSQL fill processing with FOR UPDATE locks, idempotency, CORRECTED/BUSTED, Golden Rule & audit chain."""
         fill_event = dict(payload.get("fill_event", payload))
         fill_id = str(fill_event["fill_id"])
         intent_id = str(fill_event["order_intent_id"])
@@ -668,8 +843,11 @@ class PostgresPortfolioRepository:
         symbol = str(fill_event["symbol"]).strip().upper()
         action = str(fill_event["action"]).strip().upper()
         fill_status = str(fill_event["fill_status"]).strip().upper()
-        if fill_status not in {"PARTIAL", "FILLED", "CANCELLED"}:
+        if fill_status not in {"PARTIAL", "FILLED", "CANCELLED", "CORRECTED", "BUSTED"}:
             raise ValueError(f"Unsupported fill_status for PostgresRepository apply_fill: {fill_status}")
+        parent_fill_id = str(fill_event["parent_fill_id"]).strip() if fill_event.get("parent_fill_id") else None
+        if fill_status in {"CORRECTED", "BUSTED"} and not parent_fill_id:
+            raise ValueError(f"parent_fill_id is required for fill_status={fill_status}")
         broker_seq = int(fill_event["broker_event_seq"])
         if broker_seq < 1:
             raise ValueError("broker_event_seq must be >= 1")
@@ -730,12 +908,67 @@ class PostgresPortfolioRepository:
                 curr_qty = int(pos_row[2])
                 entry_price = float(pos_row[1])
                 realized_pnl = float(pos_row[6])
+                is_adjustment = fill_status in {"CORRECTED", "BUSTED"}
+                reconciliation_required = False
+                gross_qty_for_row = 0
 
                 if fill_status == "CANCELLED":
                     delta_qty = 0
+                    gross_qty_for_row = 0
                     cash_delta = 0.0
                     pnl_delta = 0.0
                     new_intent_status = "CANCELLED"
+                elif is_adjustment:
+                    cur.execute(
+                        """
+                        SELECT order_intent_id, position_id, action, fill_status,
+                               gross_filled_qty, net_filled_qty, cash_delta, pnl_delta
+                        FROM fill_ledger
+                        WHERE fill_id = %s FOR UPDATE
+                        """,
+                        (parent_fill_id,),
+                    )
+                    parent_row = cur.fetchone()
+                    if parent_row is None:
+                        raise KeyError(f"parent_fill_id not found: {parent_fill_id}")
+                    if str(parent_row[0]) != intent_id or str(parent_row[1]) != pos_id:
+                        raise ValueError("parent_fill_id does not belong to the same order_intent_id/position_id")
+                    parent_status = str(parent_row[3]).upper()
+                    if parent_status == "CANCELLED":
+                        raise ValueError("Cannot adjust or bust a CANCELLED fill")
+
+                    parent_gross = int(parent_row[4])
+                    parent_net = int(parent_row[5])
+                    parent_cash = float(parent_row[6])
+                    parent_pnl = float(parent_row[7])
+
+                    if fill_status == "BUSTED":
+                        gross_qty_for_row = 0
+                        delta_qty = -parent_net
+                        cash_delta = round(-parent_cash, 6)
+                        pnl_delta = round(-parent_pnl, 6)
+                        reconciliation_required = True
+                    else:  # CORRECTED
+                        if filled_qty <= 0 or fill_price < 0:
+                            raise ValueError("CORRECTED fill requires filled_qty > 0 and fill_price >= 0")
+                        new_gross = filled_qty
+                        new_cash_total = round((new_gross * fill_price) - commission, 6)
+                        new_pnl_total = round((new_gross * (fill_price - entry_price)) - commission, 6)
+                        # Compare against the parent's gross cumulative contribution
+                        gross_qty_for_row = new_gross
+                        delta_qty = new_gross - parent_gross
+                        cash_delta = round(new_cash_total - parent_cash, 6)
+                        pnl_delta = round(new_pnl_total - parent_pnl, 6)
+                        reconciliation_required = True
+
+                    if already_filled + delta_qty < 0 or already_filled + delta_qty > intended_qty:
+                        raise ValueError("Adjustment causes order_intents.filled_qty to violate bounds")
+                    if curr_qty - delta_qty < 0:
+                        raise ValueError("Adjustment causes position current_quantity to go negative")
+                    updated_filled = already_filled + delta_qty
+                    new_intent_status = (
+                        "FILLED" if updated_filled >= intended_qty else ("PARTIALLY_FILLED" if updated_filled > 0 else "PENDING_FILL_CONFIRMATION")
+                    )
                 else:
                     if filled_qty <= 0 or fill_price < 0:
                         raise ValueError("filled_qty must be > 0 and fill_price >= 0")
@@ -743,6 +976,7 @@ class PostgresPortfolioRepository:
                         raise ValueError("Cumulative filled_qty exceeds intended_qty")
                     if filled_qty > curr_qty:
                         raise ValueError("filled_qty exceeds current position quantity")
+                    gross_qty_for_row = filled_qty
                     delta_qty = filled_qty
                     cash_delta = round((delta_qty * fill_price) - commission, 6)
                     pnl_delta = round((delta_qty * (fill_price - entry_price)) - commission, 6)
@@ -754,8 +988,9 @@ class PostgresPortfolioRepository:
                     INSERT INTO fill_ledger (
                         fill_id, order_intent_id, position_id, action, fill_status,
                         gross_filled_qty, net_filled_qty, fill_price, commission,
-                        cash_delta, pnl_delta, broker_event_seq, broker_event_ts, eval_nyse_date
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        cash_delta, pnl_delta, parent_fill_id, broker_event_seq,
+                        broker_event_ts, eval_nyse_date
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         fill_id,
@@ -763,12 +998,13 @@ class PostgresPortfolioRepository:
                         pos_id,
                         action,
                         fill_status,
-                        delta_qty,
+                        gross_qty_for_row,
                         delta_qty,
                         fill_price,
                         commission,
                         cash_delta,
                         pnl_delta,
+                        parent_fill_id,
                         broker_seq,
                         now,
                         eval_date,
@@ -794,7 +1030,10 @@ class PostgresPortfolioRepository:
                 new_status = pos_row[5]
 
                 if fill_status != "CANCELLED":
-                    new_status = "CLOSED" if new_qty == 0 else pos_row[5]
+                    if new_qty == 0:
+                        new_status = "CLOSED"
+                    elif new_status == "CLOSED" and new_qty > 0:
+                        new_status = "HOLD"
                     cur.execute(
                         """
                         UPDATE positions
@@ -807,22 +1046,32 @@ class PostgresPortfolioRepository:
                         (new_qty, new_realized, new_status, pos_id),
                     )
                     cash_entry_id = f"cash-{uuid.uuid4().hex[:12]}"
+                    cash_entry_type = "FILL_ADJUSTMENT" if is_adjustment else "FILL_SETTLEMENT"
                     cur.execute(
                         """
                         INSERT INTO cash_ledger (cash_entry_id, fill_id, entry_type, currency, cash_delta, note, created_at)
-                        VALUES (%s, %s, 'FILL_SETTLEMENT', 'USD', %s, %s, %s)
+                        VALUES (%s, %s, %s, 'USD', %s, %s, %s)
                         """,
-                        (cash_entry_id, fill_id, cash_delta, f"{symbol} {action} {fill_status}", now),
+                        (
+                            cash_entry_id,
+                            fill_id,
+                            cash_entry_type,
+                            cash_delta,
+                            f"{symbol} {action} {fill_status}" + (f" (parent={parent_fill_id})" if parent_fill_id else ""),
+                            now,
+                        ),
                     )
 
                 audit_payload = {
-                    "event": "FILL_SETTLEMENT",
+                    "event": "FILL_ADJUSTMENT" if is_adjustment else "FILL_SETTLEMENT",
                     "fill_id": fill_id,
+                    "parent_fill_id": parent_fill_id,
                     "order_intent_id": intent_id,
                     "position_id": pos_id,
                     "symbol": symbol,
                     "action": action,
                     "fill_status": fill_status,
+                    "gross_filled_qty": gross_qty_for_row,
                     "net_filled_qty": delta_qty,
                     "fill_price": fill_price,
                     "cash_delta": cash_delta,
@@ -837,9 +1086,14 @@ class PostgresPortfolioRepository:
                     payload=audit_payload,
                 )
 
+                result_status = (
+                    "FILL_CANCELLED_RECORDED"
+                    if fill_status == "CANCELLED"
+                    else ("FILL_ADJUSTMENT_APPLIED" if is_adjustment else "FILL_APPLIED")
+                )
                 return {
-                    "status": "FILL_APPLIED" if fill_status != "CANCELLED" else "FILL_CANCELLED_RECORDED",
-                    "reconciliation_required": False,
+                    "status": result_status,
+                    "reconciliation_required": reconciliation_required,
                     "cash_entry_id": cash_entry_id,
                     "cash_delta_recorded": cash_delta,
                     "position": {
@@ -896,7 +1150,15 @@ class PostgresPortfolioRepository:
                 cur.execute("SELECT COALESCE(SUM(cash_delta), 0.0) FROM cash_ledger")
                 cash_balance = float(cur.fetchone()[0])
                 counts: Dict[str, int] = {}
-                for tbl in ("forecasts", "decision_snapshots", "order_intents", "fill_ledger", "cash_ledger", "audit_trail"):
+                for tbl in (
+                    "canonical_snapshots",
+                    "forecasts",
+                    "decision_snapshots",
+                    "order_intents",
+                    "fill_ledger",
+                    "cash_ledger",
+                    "audit_trail",
+                ):
                     cur.execute(f"SELECT COUNT(*) FROM {tbl}")
                     counts[tbl] = int(cur.fetchone()[0])
         return {

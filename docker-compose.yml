@@ -1,0 +1,76 @@
+# ARFEZ AI v7.1 — Always-On 24/7 Deployment Compose (EK-P)
+# Required .env variables (NEVER commit real secrets):
+#   POSTGRES_PASSWORD, ARFEZ_API_TOKEN, ARFEZ_ADMIN_TOKEN, ARFEZ_READ_TOKEN (optional)
+#   ARFEZ_ALLOWED_ORIGINS (default: http://localhost:3000,http://127.0.0.1:3000)
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: arfez-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-arfez_v71}
+      POSTGRES_USER: ${POSTGRES_USER:-arfez}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - arfez_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-arfez} -d ${POSTGRES_DB:-arfez_v71}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  arfez-migrate:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ARFEZ_ENV: ${ARFEZ_ENV:-shadow}
+      ARFEZ_DATABASE_URL: postgresql://${POSTGRES_USER:-arfez}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-arfez_v71}
+    command: ["python3", "-m", "backend.app.db.migrate"]
+
+  arfez-api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: arfez-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      arfez-migrate:
+        condition: service_completed_successfully
+    environment:
+      ARFEZ_ENV: ${ARFEZ_ENV:-shadow}
+      ARFEZ_DATABASE_URL: postgresql://${POSTGRES_USER:-arfez}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-arfez_v71}
+      ARFEZ_API_TOKEN: ${ARFEZ_API_TOKEN:?Set ARFEZ_API_TOKEN in .env}
+      ARFEZ_ADMIN_TOKEN: ${ARFEZ_ADMIN_TOKEN:?Set ARFEZ_ADMIN_TOKEN in .env}
+      ARFEZ_READ_TOKEN: ${ARFEZ_READ_TOKEN:-}
+      ARFEZ_ALLOWED_ORIGINS: ${ARFEZ_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      ARFEZ_RATE_LIMIT_PER_MIN: ${ARFEZ_RATE_LIMIT_PER_MIN:-120}
+    ports:
+      - "127.0.0.1:8000:8000"
+    command: ["python3", "-m", "backend.app.http_server", "--host", "0.0.0.0", "--port", "8000"]
+
+  arfez-worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: arfez-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      arfez-migrate:
+        condition: service_completed_successfully
+    environment:
+      ARFEZ_ENV: ${ARFEZ_ENV:-shadow}
+      ARFEZ_DATABASE_URL: postgresql://${POSTGRES_USER:-arfez}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-arfez_v71}
+    command: ["python3", "-m", "backend.app.ops.runner", "--poll-seconds", "15"]
+
+volumes:
+  arfez_pgdata:

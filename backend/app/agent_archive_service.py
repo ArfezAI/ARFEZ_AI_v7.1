@@ -30,18 +30,25 @@ class AgentReportArchiveService:
 
     def __init__(
         self,
-        conn: sqlite3.Connection,
+        conn: sqlite3.Connection | None,
         lock: threading.RLock,
         prompts_dir: Path,
         manifest_path: Path,
+        *,
+        db_adapter: Any = None,
     ) -> None:
         self._conn = conn
         self._lock = lock
+        self._adapter = db_adapter
+        self._backend = getattr(db_adapter, "backend", "sqlite")
         self._prompts_dir = prompts_dir
         self._manifest_path = manifest_path
         self._init_schema()
 
     def _init_schema(self) -> None:
+        if self._backend == "postgres":
+            # Managed via backend/migrations/0001_arfez_v71_postgres_schema.sql
+            return
         with self._lock:
             self._conn.execute(
                 """
@@ -126,18 +133,29 @@ class AgentReportArchiveService:
             expected_filename = f"{raw_date}_{agent_id}_REPORT{suffix}.md"
 
         # List already-archived reports matching this date for explicit read-proof chaining
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT report_id, agent_id, report_filename, content_sha256, created_at FROM agent_reports WHERE report_filename LIKE ? ORDER BY created_at ASC",
-                (f"{raw_date}_%",),
-            ).fetchall()
+        if self._adapter is not None and self._backend == "postgres":
+            with self._adapter.transaction() as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT report_id, agent_id, report_filename, content_sha256, created_at "
+                        "FROM agent_reports WHERE report_filename LIKE %s ORDER BY created_at ASC",
+                        (f"{raw_date}_%",),
+                    )
+                    rows = cur.fetchall()
+        else:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT report_id, agent_id, report_filename, content_sha256, created_at "
+                    "FROM agent_reports WHERE report_filename LIKE ? ORDER BY created_at ASC",
+                    (f"{raw_date}_%",),
+                ).fetchall()
         archived_same_day = [
             {
                 "report_id": r[0],
                 "agent_id": r[1],
                 "report_filename": r[2],
                 "content_sha256": r[3],
-                "created_at": r[4],
+                "created_at": r[4].isoformat() if hasattr(r[4], "isoformat") else r[4],
             }
             for r in rows
         ]
@@ -176,39 +194,76 @@ class AgentReportArchiveService:
         report_id = str(payload.get("report_id") or f"rep-{uuid.uuid4().hex[:12]}")
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        with self._lock:
-            dup = self._conn.execute(
-                "SELECT report_id FROM agent_reports WHERE report_id = ? OR (agent_id = ? AND report_filename = ? AND content_sha256 = ?)",
-                (report_id, agent_id, filename, content_sha),
-            ).fetchone()
-            if dup is not None:
-                return {
-                    "status": "DUPLICATE_NOOP",
-                    "report_id": dup[0],
-                    "content_sha256": content_sha,
-                    "prompt_sha256_verified": True,
-                }
-            self._conn.execute(
-                """
-                INSERT INTO agent_reports (
-                    report_id, agent_id, workflow_mode, report_filename,
-                    prompt_manifest_version, prompt_sha256, content_sha256,
-                    content_markdown, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    report_id,
-                    agent_id,
-                    workflow_mode,
-                    filename,
-                    manifest_ver,
-                    prompt_info["prompt_sha256"],
-                    content_sha,
-                    content_md,
-                    now_iso,
-                ),
-            )
-            self._conn.commit()
+        if self._adapter is not None and self._backend == "postgres":
+            with self._adapter.transaction() as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT report_id FROM agent_reports "
+                        "WHERE report_id = %s OR (agent_id = %s AND report_filename = %s AND content_sha256 = %s)",
+                        (report_id, agent_id, filename, content_sha),
+                    )
+                    dup = cur.fetchone()
+                    if dup is not None:
+                        return {
+                            "status": "DUPLICATE_NOOP",
+                            "report_id": dup[0],
+                            "content_sha256": content_sha,
+                            "prompt_sha256_verified": True,
+                        }
+                    cur.execute(
+                        """
+                        INSERT INTO agent_reports (
+                            report_id, agent_id, workflow_mode, report_filename,
+                            prompt_manifest_version, prompt_sha256, content_sha256,
+                            content_markdown, created_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            report_id,
+                            agent_id,
+                            workflow_mode,
+                            filename,
+                            manifest_ver,
+                            prompt_info["prompt_sha256"],
+                            content_sha,
+                            content_md,
+                            now_iso,
+                        ),
+                    )
+        else:
+            with self._lock:
+                dup = self._conn.execute(
+                    "SELECT report_id FROM agent_reports WHERE report_id = ? OR (agent_id = ? AND report_filename = ? AND content_sha256 = ?)",
+                    (report_id, agent_id, filename, content_sha),
+                ).fetchone()
+                if dup is not None:
+                    return {
+                        "status": "DUPLICATE_NOOP",
+                        "report_id": dup[0],
+                        "content_sha256": content_sha,
+                        "prompt_sha256_verified": True,
+                    }
+                self._conn.execute(
+                    """
+                    INSERT INTO agent_reports (
+                        report_id, agent_id, workflow_mode, report_filename,
+                        prompt_manifest_version, prompt_sha256, content_sha256,
+                        content_markdown, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        report_id,
+                        agent_id,
+                        workflow_mode,
+                        filename,
+                        manifest_ver,
+                        prompt_info["prompt_sha256"],
+                        content_sha,
+                        content_md,
+                        now_iso,
+                    ),
+                )
+                self._conn.commit()
 
         return {
             "status": "REPORT_ARCHIVED",
@@ -228,13 +283,14 @@ class AgentReportArchiveService:
         agent_id: Optional[str] = None,
         workflow_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
+        ph = "%s" if self._backend == "postgres" else "?"
         clauses: List[str] = []
         params: List[Any] = []
         if agent_id:
-            clauses.append("agent_id = ?")
+            clauses.append(f"agent_id = {ph}")
             params.append(agent_id.strip().upper())
         if workflow_mode:
-            clauses.append("workflow_mode = ?")
+            clauses.append(f"workflow_mode = {ph}")
             params.append(workflow_mode.strip().upper())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = (
@@ -242,8 +298,14 @@ class AgentReportArchiveService:
             "prompt_manifest_version, prompt_sha256, content_sha256, created_at "
             f"FROM agent_reports {where} ORDER BY created_at DESC"
         )
-        with self._lock:
-            rows = self._conn.execute(sql, tuple(params)).fetchall()
+        if self._adapter is not None and self._backend == "postgres":
+            with self._adapter.transaction() as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(sql, tuple(params))
+                    rows = cur.fetchall()
+        else:
+            with self._lock:
+                rows = self._conn.execute(sql, tuple(params)).fetchall()
         reports = [
             {
                 "report_id": r[0],
@@ -253,7 +315,7 @@ class AgentReportArchiveService:
                 "prompt_manifest_version": r[4],
                 "prompt_sha256": r[5],
                 "content_sha256": r[6],
-                "created_at": r[7],
+                "created_at": r[7].isoformat() if hasattr(r[7], "isoformat") else r[7],
             }
             for r in rows
         ]
@@ -266,16 +328,30 @@ class AgentReportArchiveService:
         }
 
     def get_report(self, report_id: str) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT report_id, agent_id, workflow_mode, report_filename,
-                       prompt_manifest_version, prompt_sha256, content_sha256,
-                       content_markdown, created_at
-                FROM agent_reports WHERE report_id = ?
-                """,
-                (report_id,),
-            ).fetchone()
+        if self._adapter is not None and self._backend == "postgres":
+            with self._adapter.transaction() as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT report_id, agent_id, workflow_mode, report_filename,
+                               prompt_manifest_version, prompt_sha256, content_sha256,
+                               content_markdown, created_at
+                        FROM agent_reports WHERE report_id = %s
+                        """,
+                        (report_id,),
+                    )
+                    row = cur.fetchone()
+        else:
+            with self._lock:
+                row = self._conn.execute(
+                    """
+                    SELECT report_id, agent_id, workflow_mode, report_filename,
+                           prompt_manifest_version, prompt_sha256, content_sha256,
+                           content_markdown, created_at
+                    FROM agent_reports WHERE report_id = ?
+                    """,
+                    (report_id,),
+                ).fetchone()
         if row is None:
             return None
         return {
@@ -287,5 +363,5 @@ class AgentReportArchiveService:
             "prompt_sha256": row[5],
             "content_sha256": row[6],
             "content_markdown": row[7],
-            "created_at": row[8],
+            "created_at": row[8].isoformat() if hasattr(row[8], "isoformat") else row[8],
         }

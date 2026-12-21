@@ -54,9 +54,19 @@ def _annualized_sharpe(returns: Sequence[float], periods_per_year: float = 252.0
 class EvaluationAndPaperService:
     """Reproducible forecast scoring, zero-lookahead walk-forward & persistent paper gate tracker."""
 
-    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock, cfg: Dict[str, Any]) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection | None,
+        lock: threading.RLock,
+        cfg: Dict[str, Any],
+        *,
+        db_adapter: Any = None,
+    ) -> None:
         self._conn = conn
         self._lock = lock
+        self._adapter = db_adapter
+        self._backend = getattr(db_adapter, "backend", "sqlite")
+        self._ph = "%s" if self._backend == "postgres" else "?"
         rollout = cfg.get("rollout_gates", {})
         self._min_signals = int(rollout.get("PAPER_MIN_SAT_SIGNALS", 50))
         self._target_signals = int(rollout.get("PAPER_TARGET_SAT_SIGNALS", 75))
@@ -65,6 +75,9 @@ class EvaluationAndPaperService:
         self._init_schema()
 
     def _init_schema(self) -> None:
+        if self._backend == "postgres":
+            # Managed via backend/migrations/0001_arfez_v71_postgres_schema.sql
+            return
         with self._lock:
             self._conn.execute(
                 """
@@ -263,30 +276,56 @@ class EvaluationAndPaperService:
             execution_mode=exec_mode,
         )
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self._lock:
-            existing = self._conn.execute(
-                "SELECT 1 FROM paper_gate_signals WHERE signal_id = ?",
-                (sig_id,),
-            ).fetchone()
-            if existing is not None:
-                return {"status": "DUPLICATE_NOOP", "signal_id": sig_id, "gate": self.get_paper_gate_evaluation()}
-            self._conn.execute(
-                """
-                INSERT INTO paper_gate_signals (
-                    signal_id, decision_id, q_signal, ef_status, ef_score, cohort_label, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    sig_id,
-                    str(dec_id) if dec_id else None,
-                    float(q_val),
-                    str(ef_info["ef_status"]),
-                    float(ef_info["ef_i"]) if ef_info.get("ef_i") is not None else None,
-                    cohort,
-                    now_iso,
-                ),
-            )
-            self._conn.commit()
+        if self._adapter is not None and self._backend == "postgres":
+            with self._adapter.transaction() as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT 1 FROM paper_gate_signals WHERE signal_id = %s",
+                        (sig_id,),
+                    )
+                    if cur.fetchone() is not None:
+                        return {"status": "DUPLICATE_NOOP", "signal_id": sig_id, "gate": self.get_paper_gate_evaluation()}
+                    cur.execute(
+                        """
+                        INSERT INTO paper_gate_signals (
+                            signal_id, decision_id, q_signal, ef_status, ef_score, cohort_label, created_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            sig_id,
+                            str(dec_id) if dec_id else None,
+                            float(q_val),
+                            str(ef_info["ef_status"]),
+                            float(ef_info["ef_i"]) if ef_info.get("ef_i") is not None else None,
+                            cohort,
+                            now_iso,
+                        ),
+                    )
+        else:
+            with self._lock:
+                existing = self._conn.execute(
+                    "SELECT 1 FROM paper_gate_signals WHERE signal_id = ?",
+                    (sig_id,),
+                ).fetchone()
+                if existing is not None:
+                    return {"status": "DUPLICATE_NOOP", "signal_id": sig_id, "gate": self.get_paper_gate_evaluation()}
+                self._conn.execute(
+                    """
+                    INSERT INTO paper_gate_signals (
+                        signal_id, decision_id, q_signal, ef_status, ef_score, cohort_label, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sig_id,
+                        str(dec_id) if dec_id else None,
+                        float(q_val),
+                        str(ef_info["ef_status"]),
+                        float(ef_info["ef_i"]) if ef_info.get("ef_i") is not None else None,
+                        cohort,
+                        now_iso,
+                    ),
+                )
+                self._conn.commit()
         return {
             "status": "PAPER_SIGNAL_RECORDED",
             "signal_id": sig_id,
@@ -297,10 +336,18 @@ class EvaluationAndPaperService:
         }
 
     def get_paper_gate_evaluation(self, kill_switch_state: str = "NORMAL") -> Dict[str, Any]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT signal_id, q_signal, ef_status, ef_score FROM paper_gate_signals ORDER BY created_at ASC"
-            ).fetchall()
+        if self._adapter is not None and self._backend == "postgres":
+            with self._adapter.transaction() as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT signal_id, q_signal, ef_status, ef_score FROM paper_gate_signals ORDER BY created_at ASC"
+                    )
+                    rows = cur.fetchall()
+        else:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT signal_id, q_signal, ef_status, ef_score FROM paper_gate_signals ORDER BY created_at ASC"
+                ).fetchall()
 
         gate = PaperTradingGate(
             min_signals=self._min_signals,

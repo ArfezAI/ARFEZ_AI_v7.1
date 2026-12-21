@@ -13,6 +13,13 @@ from urllib.parse import parse_qs, urlparse
 
 from backend.app.contracts import ContractValidationError
 from backend.app.db.config import DatabaseUnavailableError
+from backend.app.security import (
+    MAX_REQUEST_BODY_BYTES,
+    SecurityConfig,
+    SlidingWindowRateLimiter,
+    authenticate_and_authorize,
+    load_security_config,
+)
 from backend.app.services import ArfezStage1Service
 
 
@@ -68,6 +75,8 @@ def dispatch_request(
         try:
             if path == "/api/data/canonical/validate":
                 return 200, service.validate_canonical_snapshot(payload)
+            if path == "/api/data/canonical/save":
+                return 200, service.save_canonical_snapshot(payload)
             if path == "/api/data/pit-check":
                 packet = payload.get("packet", payload)
                 stale_hours = float(payload.get("stale_threshold_hours", 24.0))
@@ -117,29 +126,84 @@ def dispatch_request(
     return 405, {"error": "METHOD_NOT_ALLOWED", "method": method}
 
 
-def make_handler(service: ArfezStage1Service):
+def make_handler(
+    service: ArfezStage1Service,
+    security_config: SecurityConfig | None = None,
+    rate_limiter: SlidingWindowRateLimiter | None = None,
+):
+    sec_cfg = security_config or load_security_config()
+    limiter = rate_limiter or SlidingWindowRateLimiter(sec_cfg.rate_limit_per_min)
+
     class ArfezHandler(BaseHTTPRequestHandler):
-        def _send_json(self, code: int, data: Dict[str, Any]) -> None:
+        def _send_json(self, code: int, data: Dict[str, Any], extra_headers: Dict[str, str] | None = None) -> None:
             raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            allowed_origin = sec_cfg.resolve_cors_origin(self.headers.get("Origin"))
+            if allowed_origin:
+                self.send_header("Access-Control-Allow-Origin", allowed_origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(raw)
 
+        def _guard(self, method: str, path: str) -> bool:
+            client_ip = self.client_address[0] if self.client_address else "unknown"
+            allowed_rate, retry_after = limiter.allow(client_ip)
+            if not allowed_rate:
+                self._send_json(
+                    429,
+                    {"error": "RATE_LIMIT_EXCEEDED", "detail": "Too many requests; slow down."},
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return False
+            allowed_auth, status_code, err_code, detail = authenticate_and_authorize(
+                sec_cfg,
+                method,
+                path,
+                self.headers.get("Authorization"),
+            )
+            if not allowed_auth:
+                hdrs = {"WWW-Authenticate": "Bearer"} if status_code == 401 else None
+                self._send_json(status_code, {"error": err_code, "detail": detail}, extra_headers=hdrs)
+                return False
+            return True
+
         def do_OPTIONS(self) -> None:  # noqa: N802
+            req_origin = self.headers.get("Origin")
+            if req_origin and not sec_cfg.resolve_cors_origin(req_origin):
+                self._send_json(403, {"error": "CORS_ORIGIN_DENIED", "detail": "Origin is not allowlisted."})
+                return
             self._send_json(200, {"ok": True})
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if not self._guard("GET", parsed.path):
+                return
             code, data = dispatch_request(service, "GET", parsed.path, query=parse_qs(parsed.query))
             self._send_json(code, data)
 
         def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0") or "0")
+            parsed_path = urlparse(self.path).path
+            if not self._guard("POST", parsed_path):
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                self._send_json(400, {"error": "INVALID_CONTENT_LENGTH", "detail": "Content-Length must be an integer"})
+                return
+            if length < 0 or length > MAX_REQUEST_BODY_BYTES:
+                self._send_json(413, {"error": "PAYLOAD_TOO_LARGE", "detail": f"Max request size is {MAX_REQUEST_BODY_BYTES} bytes"})
+                return
             raw_body = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 body = json.loads(raw_body.decode("utf-8"))
@@ -148,7 +212,7 @@ def make_handler(service: ArfezStage1Service):
             except ValueError as exc:
                 self._send_json(400, {"error": "INVALID_JSON", "detail": str(exc)})
                 return
-            code, data = dispatch_request(service, "POST", urlparse(self.path).path, body)
+            code, data = dispatch_request(service, "POST", parsed_path, body)
             self._send_json(code, data)
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -164,9 +228,11 @@ def create_server(
     env: str | None = None,
     database_url: str | None = None,
     sqlite_db_path: str | None = None,
+    security_config: SecurityConfig | None = None,
 ) -> ThreadingHTTPServer:
     service = ArfezStage1Service(env=env, database_url=database_url, sqlite_db_path=sqlite_db_path)
-    return ThreadingHTTPServer((host, port), make_handler(service))
+    sec_cfg = security_config or load_security_config(env=env)
+    return ThreadingHTTPServer((host, port), make_handler(service, security_config=sec_cfg))
 
 
 def main() -> None:

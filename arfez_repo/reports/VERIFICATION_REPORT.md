@@ -1,7 +1,7 @@
 # ARFEZ AI v7.1 — Tekrar Üretilebilir Doğrulama Raporu
 
 - **Komut:** `python3 -m tests.run_all_tests`
-- **Tarih (UTC):** `2026-12-21T11:16:12.355473+00:00`
+- **Tarih (UTC):** `2026-12-21T11:39:52.221348+00:00`
 - **Ortam:** Python `3.11.2` · SQLite `3.40.1` · `Linux-4.19.0-gvisor-x86_64-with-glibc2.36`
 - **Kapsam:** `LOCAL_PYTHON_3_11_SQLITE_MOCK_SIMULATION`
 - **Toplam Sonuç:** **`104/105` GEÇTİ** (`1` bilinen açık ODR kalibrasyon farkı · `0` beklenmeyen hata)
@@ -10,11 +10,11 @@
 
 | Paket | Toplam | Geçen | Açık ODR Farkı | Hata | Süre (ms) |
 |---|---:|---:|---:|---:|---:|
-| EK-G.5 Prototype Suite (`tests.test_sat_v621`) | 47 | 46 | 1 | 0 | 46.62 |
+| EK-G.5 Prototype Suite (`tests.test_sat_v621`) | 47 | 46 | 1 | 0 | 44.17 |
   - *Açık ODR Farkı:* `test_asymmetric_tpsl_disabled_preserves_v621_outputs` — ODR-03 (V8-15 crowding_score*10.0 calibration: 20.31 vs 19.52 awaits PROJECT_OWNER)
-| SSOT, PIT, 77A Parity & AK-08 Suite (`tests.test_thresholds_ssot_and_pit`) | 5 | 5 | 0 | 0 | 14.71 |
-| AK-40 Integrated Suite (EK-O.2 #1-#40) (`tests.test_ak40_scenarios`) | 40 | 40 | 0 | 0 | 21.95 |
-| Priority 7 Suite (EK-G.6 P7-T01..T12 + T05b) (`tests.test_priority7_suite`) | 13 | 13 | 0 | 0 | 13.44 |
+| SSOT, PIT, 77A Parity & AK-08 Suite (`tests.test_thresholds_ssot_and_pit`) | 5 | 5 | 0 | 0 | 15.2 |
+| AK-40 Integrated Suite (EK-O.2 #1-#40) (`tests.test_ak40_scenarios`) | 40 | 40 | 0 | 0 | 20.71 |
+| Priority 7 Suite (EK-G.6 P7-T01..T12 + T05b) (`tests.test_priority7_suite`) | 13 | 13 | 0 | 0 | 10.79 |
 
 ## Kapsam Dışı (Erteli / Canlı Olmayan) Kontroller
 

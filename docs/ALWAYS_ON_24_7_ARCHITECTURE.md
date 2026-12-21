@@ -1,7 +1,7 @@
 # ARFEZ AI v7.1 — 7/24 Sürekli Çalışma ve İşletim Mimarisi Tasarımı
 
 > **Bağlayıcı Şartname Karşılığı:** [`ARFEZ_AI_v7.1.md` — `EK-P`](../ARFEZ_AI_v7.1.md)  
-> **Durum:** `ARCHITECTURE_SPECIFICATION` *(kodlanmış çalışan 7/24 daemon/scheduler henüz mevcut değildir)*  
+> **Durum:** `CODE_IMPLEMENTED / LIVE_PG_AND_DOCKER_NOT_VERIFIED` *(ops, migration `0001`–`0003`, security, Dockerfile, docker-compose ve yedekleme betiği kodlandı; canlı PostgreSQL 15+ ve Docker çalışma testi hedef ortamda yapılmalıdır)*  
 > **Değişmez Kural:** Yatırım formülleri, `EK-F` eşikleri, `ODR-01`–`ODR-18` ve 8/8 güvenlik kilidi korunur.
 
 ---
@@ -19,37 +19,37 @@
 
 ```text
 [Bilgisayar / Telefon — React Web Arayüzü]
-                 │ HTTPS + Auth/RBAC
-      [API Sunucusu — FastAPI + uvicorn]
+                 │ HTTPS + Auth/RBAC (security.py)
+      [API Sunucusu — http_server.py / FastAPI]
                  │
    ┌─────────────┴───────────────────────────────────────────┐
    │              7/24 ARFEZ Çalışma Servisi                 │
-   │  1. Scheduler    : Takvim bazlı idempotent iş üretir    │
-   │  2. Worker       : SKIP LOCKED ile kuyruktan iş alır    │
-   │  3. Risk Watchdog: Kilit, heartbeat & KillSwitch denetimi│
-   │  4. Monitoring   : Metrik, log, alarm & günlük rapor    │
+   │  1. Scheduler    : ops/scheduler.py (NYSE takvim)       │
+   │  2. Worker       : ops/worker.py (SKIP LOCKED/backoff)  │
+   │  3. Risk Watchdog: ops/watchdog.py (kilit/hash/heartbeat)│
+   │  4. Runner       : ops/runner.py (docker-compose)       │
    └─────────────┬───────────────────────────────────────────┘
                  │
-     [PostgreSQL 15+ Kalıcı Veritabanı]
+     [PostgreSQL 15+ Kalıcı Veritabanı — 0001..0003]
      - canonical_snapshots / canonical_market_records
      - forecasts / decision_snapshots / order_intents / fill_ledger
      - positions / cash_ledger / audit_trail (append-only SHA-256)
      - paper_gate_signals / agent_reports / auth_nonces
-     - scheduled_jobs & job_runs (eklenecek 7/24 kuyruk tabloları)
+     - scheduled_jobs / job_runs / service_heartbeats / kill_switch_state
 ```
 
 ---
 
 ## 3. Mevcut Kod ↔ 7/24 Hedef Fark Özeti (`2026-12-21`)
 
-| Katman | Mevcut Durum | 7/24 İçin Gerekli İş |
+| Katman | Mevcut Durum | 7/24 İçin Kalan Dış İş |
 |---|---|---|
-| **Veritabanı** | `PortfolioLedgerService` varsayılanı `:memory:` SQLite (`backend/app/portfolio_service.py:65`); `0001_arfez_v71_postgres_schema.sql` hazır | Canlı PostgreSQL 15+ adaptörü; `:memory:` varsayılanının üretim/gölge modda yasaklanması |
+| **Veritabanı** | `backend/app/db/` (`adapter.py`, `repository.py`, `config.py`, `migrate.py`) ve `0001`–`0003` migration hazır; `shadow`/`production` modda `:memory:` yasak (`DEGRADED_HALT`) | Canlı PostgreSQL 15+ sunucusunda migration ve eşzamanlılık testi (`NOT_VERIFIED`) |
 | **Veri Sağlayıcılar** | 6 adaptör sınıfı mevcut (fail-closed); OHLCV/SEC canlı doğrulama ve Haber/Makro/Analist/NBBO canlı eşlemeleri bekliyor | Lisanslı bağlantılar, retry/rate-limit, `available_at` PIT doğrulaması |
-| **AL / SAT Tarama** | `BuyScannerService` + `UnifiedCycleService` birim/entegrasyon testli | 40 hisse evreniyle gerçek veri üzerinden uçtan uca zamanlanmış çalıştırma |
-| **React Arayüzü** | Görev dağıtımı, arşiv ve kilitlerde API bağlı; `OverviewTab` ve `WatchlistTab` ana rakamlarda hâlâ statik oturum verisi gösteriyor | Statik `PORTFOLIO_SNAPSHOT` ve `WATCHLIST_40` bağımlılığının tamamen kaldırılması |
-| **7/24 Daemon** | Henüz yok (`http_server.py` / `main.py` yalnızca API sunucusudur) | `Scheduler`, `Worker`, `Watchdog`, `job_runs` tablosu ve otomatik restart |
-| **İzleme & Güvenlik** | Yerel test ve audit zinciri mevcut; merkezi alarm/yedek/RBAC yok | Auth/RBAC, şifreli secret yönetimi, `pg_dump` yedekleme ve kesinti alarmları |
+| **AL / SAT / Risk Tarama** | `BuyScannerService` + `UnifiedCycleService` (`VarEsEngine`, `KillSwitchEngine`, `persist_decisions`) testli | 40 hisse evreniyle gerçek veri üzerinden uçtan uca zamanlanmış çalıştırma |
+| **React Arayüzü** | Görev dağıtımı (dinamik UTC tarih), arşiv ve kilitlerde API bağlı; `OverviewTab` ve `WatchlistTab` ana rakamlarda statik referans gösterir | Canlı veri akışı bağlandığında statik referans tablolarının beslenmesi |
+| **7/24 Daemon & Dağıtım** | `ops/scheduler.py`, `ops/worker.py`, `ops/watchdog.py`, `ops/runner.py`, `backend/Dockerfile`, `docker-compose.yml`, `ops/windows_start_arfez.ps1` hazır | Docker/VPS/UPS ortamında canlı çalıştırma ve alarm webhook bağlantısı |
+| **İzleme & Güvenlik** | `backend/app/security.py` (Bearer/RBAC/CORS allowlist/rate-limit/security headers), `ops/backup_postgres.sh` ve audit zinciri hazır | TLS ters vekil, gerçek secret enjeksiyonu ve aylık backup geri yükleme tatbikatı |
 
 ---
 
