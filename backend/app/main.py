@@ -16,7 +16,7 @@ from backend.app.services import ArfezStage1Service
 
 app = FastAPI(
     title="ARFEZ AI v7.1 API",
-    version="0.2.0-stage2",
+    version="0.3.0-stage3",
     description="Modular backend wrapping canonical arfez_repo/ core modules. LIVE_EXECUTION_ALLOWED=false.",
 )
 
@@ -92,6 +92,26 @@ def data_sanity(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 def data_assemble(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     try:
         return service.assemble_canonical_snapshot(payload)
+    except ContractValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/scanner/buy")
+def scanner_buy(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.run_buy_scan(payload)
+    except ContractValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/pipeline/run-cycle")
+def pipeline_run_cycle(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.run_unified_cycle(payload)
     except ContractValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (KeyError, TypeError, ValueError) as exc:

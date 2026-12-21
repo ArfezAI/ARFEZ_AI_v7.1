@@ -46,6 +46,10 @@ def dispatch_request(service: ArfezStage1Service, method: str, path: str, body: 
                 return 200, service.evaluate_bar_sanity(payload)
             if path == "/api/data/assemble":
                 return 200, service.assemble_canonical_snapshot(payload)
+            if path == "/api/scanner/buy":
+                return 200, service.run_buy_scan(payload)
+            if path == "/api/pipeline/run-cycle":
+                return 200, service.run_unified_cycle(payload)
             if path == "/api/gates/paper-status":
                 return 200, service.get_paper_gate_status(str(payload.get("kill_switch_state", "NORMAL")))
         except ContractValidationError as exc:

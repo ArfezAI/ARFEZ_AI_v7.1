@@ -22,6 +22,8 @@ from backend.app.contracts import (  # noqa: E402
     ContractValidationError,
     DecisionSnapshot,
 )
+from backend.app.buy_scanner import BuyScannerService  # noqa: E402
+from backend.app.cycle_service import UnifiedCycleService  # noqa: E402
 from backend.app.data_assembler import SnapshotAssembler  # noqa: E402
 from backend.app.providers import build_default_providers  # noqa: E402
 
@@ -37,12 +39,21 @@ class ArfezStage1Service:
         self._bundle = config_loader.load_thresholds(THRESHOLDS_PATH, enforce_locks=True)
         self._assembler = SnapshotAssembler()
         self._providers = build_default_providers()
+        locks = config_loader.verify_immutable_security_locks(self._bundle.raw)
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        self._buy_scanner = BuyScannerService(self._bundle.raw)
+        self._cycle_service = UnifiedCycleService(
+            cfg=self._bundle.raw,
+            config_hash=self._bundle.config_hash,
+            active_locks=locks,
+            prompt_manifest_version=str(manifest.get("manifest_version", "UNKNOWN")),
+        )
 
     def get_health(self) -> Dict[str, Any]:
         locks = config_loader.verify_immutable_security_locks(self._bundle.raw)
         return {
             "status": "OK",
-            "stage": "STAGE_2_DATA_PROVIDERS_AND_ASSEMBLY",
+            "stage": "STAGE_3_BUY_SCANNER_AND_UNIFIED_CYCLE",
             "canonical_python_root": "arfez_repo/",
             "config_hash": self._bundle.config_hash,
             "locks_verified": all(
@@ -196,6 +207,39 @@ class ArfezStage1Service:
             raw_records=raw_records,
             sanity_checks_by_symbol=sanity_map,
             snapshot_id=str(snapshot_id) if snapshot_id else None,
+        )
+
+    def run_buy_scan(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        snap_payload = payload.get("snapshot")
+        if not isinstance(snap_payload, dict):
+            raise ValueError("snapshot object is required")
+        snapshot = CanonicalSnapshot.from_payload(snap_payload)
+        candidates = payload.get("candidates_by_symbol")
+        if not isinstance(candidates, dict):
+            raise ValueError("candidates_by_symbol object is required")
+        ks = str(payload.get("kill_switch_state", "NORMAL"))
+        equity = payload.get("equity_usd")
+        return self._buy_scanner.scan_snapshot(
+            snapshot=snapshot,
+            candidates_by_symbol=candidates,
+            kill_switch_state=ks,
+            equity_usd=float(equity) if equity is not None else None,
+        )
+
+    def run_unified_cycle(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        snap_payload = payload.get("snapshot")
+        if not isinstance(snap_payload, dict):
+            raise ValueError("snapshot object is required")
+        snapshot = CanonicalSnapshot.from_payload(snap_payload)
+        equity = payload.get("equity_usd")
+        return self._cycle_service.run_cycle(
+            snapshot=snapshot,
+            candidates_by_symbol=payload.get("candidates_by_symbol"),
+            positions_by_symbol=payload.get("positions_by_symbol"),
+            market_data_by_symbol=payload.get("market_data_by_symbol"),
+            cooldown_symbols=payload.get("cooldown_symbols"),
+            kill_switch_state=str(payload.get("kill_switch_state", "NORMAL")),
+            equity_usd=float(equity) if equity is not None else None,
         )
 
     def build_reproducible_decision_envelope(
