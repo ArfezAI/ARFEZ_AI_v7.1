@@ -22,6 +22,8 @@ from backend.app.contracts import (  # noqa: E402
     ContractValidationError,
     DecisionSnapshot,
 )
+from backend.app.data_assembler import SnapshotAssembler  # noqa: E402
+from backend.app.providers import build_default_providers  # noqa: E402
 
 
 def _sha256_file(path: Path) -> str:
@@ -33,12 +35,14 @@ class ArfezStage1Service:
 
     def __init__(self) -> None:
         self._bundle = config_loader.load_thresholds(THRESHOLDS_PATH, enforce_locks=True)
+        self._assembler = SnapshotAssembler()
+        self._providers = build_default_providers()
 
     def get_health(self) -> Dict[str, Any]:
         locks = config_loader.verify_immutable_security_locks(self._bundle.raw)
         return {
             "status": "OK",
-            "stage": "STAGE_1_BACKEND_AND_DATA_CONTRACTS",
+            "stage": "STAGE_2_DATA_PROVIDERS_AND_ASSEMBLY",
             "canonical_python_root": "arfez_repo/",
             "config_hash": self._bundle.config_hash,
             "locks_verified": all(
@@ -164,6 +168,35 @@ class ArfezStage1Service:
             "stale_threshold_hours": stale_threshold_hours,
             "open_note": "Weekend (Sunday) 24h stale rule remains OWNER_DECISION_REQUIRED per spec.",
         }
+
+    def get_data_providers_status(self) -> Dict[str, Any]:
+        return {
+            "providers": [p.readiness_dict() for p in self._providers],
+            "live_feeds_verified": False,
+        }
+
+    def evaluate_bar_sanity(self, bar_input: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(bar_input, dict):
+            raise ValueError("bar_input must be a JSON object")
+        return self._assembler.evaluate_bar_sanity(bar_input)
+
+    def assemble_canonical_snapshot(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        asof_date = str(payload.get("asof_date") or "").strip()
+        if not asof_date:
+            raise ValueError("asof_date is required")
+        raw_records = payload.get("records", [])
+        if not isinstance(raw_records, list):
+            raise ValueError("records must be a list")
+        sanity_map = payload.get("sanity_checks_by_symbol")
+        if sanity_map is not None and not isinstance(sanity_map, dict):
+            raise ValueError("sanity_checks_by_symbol must be an object")
+        snapshot_id = payload.get("snapshot_id")
+        return self._assembler.assemble(
+            asof_date=asof_date,
+            raw_records=raw_records,
+            sanity_checks_by_symbol=sanity_map,
+            snapshot_id=str(snapshot_id) if snapshot_id else None,
+        )
 
     def build_reproducible_decision_envelope(
         self,

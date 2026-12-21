@@ -30,6 +30,8 @@ def dispatch_request(service: ArfezStage1Service, method: str, path: str, body: 
             return 200, service.get_paper_gate_status()
         if path == "/api/rotation/status":
             return 200, service.get_rotation_status()
+        if path == "/api/data/providers":
+            return 200, service.get_data_providers_status()
         return 404, {"error": "NOT_FOUND", "path": path}
 
     if method == "POST":
@@ -40,11 +42,15 @@ def dispatch_request(service: ArfezStage1Service, method: str, path: str, body: 
                 packet = payload.get("packet", payload)
                 stale_hours = float(payload.get("stale_threshold_hours", 24.0))
                 return 200, service.run_pit_check(packet, stale_threshold_hours=stale_hours)
+            if path == "/api/data/sanity":
+                return 200, service.evaluate_bar_sanity(payload)
+            if path == "/api/data/assemble":
+                return 200, service.assemble_canonical_snapshot(payload)
             if path == "/api/gates/paper-status":
                 return 200, service.get_paper_gate_status(str(payload.get("kill_switch_state", "NORMAL")))
         except ContractValidationError as exc:
             return 422, {"error": "CONTRACT_VALIDATION_ERROR", "detail": str(exc)}
-        except (TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError) as exc:
             return 400, {"error": "BAD_REQUEST", "detail": str(exc)}
         return 404, {"error": "NOT_FOUND", "path": path}
 

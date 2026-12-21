@@ -16,7 +16,7 @@ from backend.app.services import ArfezStage1Service
 
 app = FastAPI(
     title="ARFEZ AI v7.1 API",
-    version="0.1.0-stage1",
+    version="0.2.0-stage2",
     description="Modular backend wrapping canonical arfez_repo/ core modules. LIVE_EXECUTION_ALLOWED=false.",
 )
 
@@ -73,3 +73,26 @@ def pit_check(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     packet = payload.get("packet", payload)
     stale_hours = float(payload.get("stale_threshold_hours", 24.0))
     return service.run_pit_check(packet, stale_threshold_hours=stale_hours)
+
+
+@app.get("/api/data/providers")
+def data_providers() -> Dict[str, Any]:
+    return service.get_data_providers_status()
+
+
+@app.post("/api/data/sanity")
+def data_sanity(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.evaluate_bar_sanity(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/data/assemble")
+def data_assemble(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.assemble_canonical_snapshot(payload)
+    except ContractValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
