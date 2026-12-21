@@ -32,6 +32,10 @@ def dispatch_request(service: ArfezStage1Service, method: str, path: str, body: 
             return 200, service.get_rotation_status()
         if path == "/api/data/providers":
             return 200, service.get_data_providers_status()
+        if path == "/api/portfolio":
+            return 200, service.get_portfolio()
+        if path == "/api/portfolio/reconciliation":
+            return 200, service.get_portfolio_reconciliation()
         return 404, {"error": "NOT_FOUND", "path": path}
 
     if method == "POST":
@@ -50,11 +54,25 @@ def dispatch_request(service: ArfezStage1Service, method: str, path: str, body: 
                 return 200, service.run_buy_scan(payload)
             if path == "/api/pipeline/run-cycle":
                 return 200, service.run_unified_cycle(payload)
+            if path == "/api/portfolio/positions":
+                return 200, service.open_position_manual(payload)
+            if path == "/api/portfolio/forecasts":
+                return 200, service.record_forecast(payload)
+            if path == "/api/portfolio/order-intents":
+                return 200, service.register_order_intent(payload)
+            if path == "/api/portfolio/fills":
+                return 200, service.apply_fill_event(payload)
+            if path == "/api/risk/var-es":
+                return 200, service.evaluate_var_es(payload)
+            if path == "/api/risk/kill-switch":
+                return 200, service.evaluate_kill_switch(payload)
             if path == "/api/gates/paper-status":
                 return 200, service.get_paper_gate_status(str(payload.get("kill_switch_state", "NORMAL")))
         except ContractValidationError as exc:
             return 422, {"error": "CONTRACT_VALIDATION_ERROR", "detail": str(exc)}
-        except (KeyError, TypeError, ValueError) as exc:
+        except KeyError as exc:
+            return 400, {"error": "MISSING_OR_UNKNOWN_KEY", "detail": str(exc)}
+        except (TypeError, ValueError) as exc:
             return 400, {"error": "BAD_REQUEST", "detail": str(exc)}
         return 404, {"error": "NOT_FOUND", "path": path}
 

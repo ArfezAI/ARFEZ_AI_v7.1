@@ -25,6 +25,7 @@ from backend.app.contracts import (  # noqa: E402
 from backend.app.buy_scanner import BuyScannerService  # noqa: E402
 from backend.app.cycle_service import UnifiedCycleService  # noqa: E402
 from backend.app.data_assembler import SnapshotAssembler  # noqa: E402
+from backend.app.portfolio_service import PortfolioLedgerService  # noqa: E402
 from backend.app.providers import build_default_providers  # noqa: E402
 
 
@@ -48,12 +49,13 @@ class ArfezStage1Service:
             active_locks=locks,
             prompt_manifest_version=str(manifest.get("manifest_version", "UNKNOWN")),
         )
+        self._portfolio = PortfolioLedgerService(self._bundle.raw)
 
     def get_health(self) -> Dict[str, Any]:
         locks = config_loader.verify_immutable_security_locks(self._bundle.raw)
         return {
             "status": "OK",
-            "stage": "STAGE_3_BUY_SCANNER_AND_UNIFIED_CYCLE",
+            "stage": "STAGE_4_PORTFOLIO_LEDGER_AND_RISK_GATES",
             "canonical_python_root": "arfez_repo/",
             "config_hash": self._bundle.config_hash,
             "locks_verified": all(
@@ -71,7 +73,7 @@ class ArfezStage1Service:
             ),
             "live_execution_allowed": False,
             "auto_execute_default": False,
-            "database_mode": "LOCAL_STAGE1_NO_PROD_PG_YET",
+            "database_mode": "LOCAL_SQLITE_DEV_LEDGER_PG_DDL_READY",
         }
 
     def get_locks_and_config(self) -> Dict[str, Any]:
@@ -241,6 +243,30 @@ class ArfezStage1Service:
             kill_switch_state=str(payload.get("kill_switch_state", "NORMAL")),
             equity_usd=float(equity) if equity is not None else None,
         )
+
+    def get_portfolio(self) -> Dict[str, Any]:
+        return self._portfolio.get_portfolio_summary()
+
+    def get_portfolio_reconciliation(self) -> Dict[str, Any]:
+        return self._portfolio.get_reconciliation_snapshot()
+
+    def open_position_manual(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._portfolio.open_position_manual(payload)
+
+    def record_forecast(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._portfolio.record_forecast(payload)
+
+    def register_order_intent(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._portfolio.register_order_intent(payload)
+
+    def apply_fill_event(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._portfolio.apply_fill(payload)
+
+    def evaluate_var_es(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._portfolio.evaluate_var_es(payload)
+
+    def evaluate_kill_switch(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._portfolio.evaluate_kill_switch(payload)
 
     def build_reproducible_decision_envelope(
         self,

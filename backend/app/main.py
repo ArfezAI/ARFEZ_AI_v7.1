@@ -16,7 +16,7 @@ from backend.app.services import ArfezStage1Service
 
 app = FastAPI(
     title="ARFEZ AI v7.1 API",
-    version="0.3.0-stage3",
+    version="0.4.0-stage4",
     description="Modular backend wrapping canonical arfez_repo/ core modules. LIVE_EXECUTION_ALLOWED=false.",
 )
 
@@ -114,5 +114,63 @@ def pipeline_run_cycle(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         return service.run_unified_cycle(payload)
     except ContractValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/portfolio")
+def portfolio_summary() -> Dict[str, Any]:
+    return service.get_portfolio()
+
+
+@app.get("/api/portfolio/reconciliation")
+def portfolio_reconciliation() -> Dict[str, Any]:
+    return service.get_portfolio_reconciliation()
+
+
+@app.post("/api/portfolio/positions")
+def portfolio_open_position(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.open_position_manual(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/portfolio/forecasts")
+def portfolio_record_forecast(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.record_forecast(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/portfolio/order-intents")
+def portfolio_order_intent(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.register_order_intent(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/portfolio/fills")
+def portfolio_apply_fill(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.apply_fill_event(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/risk/var-es")
+def risk_var_es(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.evaluate_var_es(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/risk/kill-switch")
+def risk_kill_switch(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.evaluate_kill_switch(payload)
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
