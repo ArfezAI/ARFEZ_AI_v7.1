@@ -16,7 +16,7 @@ from backend.app.services import ArfezStage1Service
 
 app = FastAPI(
     title="ARFEZ AI v7.1 API",
-    version="0.4.0-stage4",
+    version="0.5.0-stage5",
     description="Modular backend wrapping canonical arfez_repo/ core modules. LIVE_EXECUTION_ALLOWED=false.",
 )
 
@@ -174,3 +174,32 @@ def risk_kill_switch(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         return service.evaluate_kill_switch(payload)
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/evaluation/forecasts")
+def evaluation_forecasts(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.evaluate_forecasts_vs_realized(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/evaluation/walk-forward")
+def evaluation_walk_forward(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.run_walk_forward_check(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/paper/signals")
+def paper_record_signal(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.record_paper_signal(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/paper/gate")
+def paper_gate_evaluation() -> Dict[str, Any]:
+    return service.get_paper_gate_evaluation()

@@ -25,6 +25,7 @@ from backend.app.contracts import (  # noqa: E402
 from backend.app.buy_scanner import BuyScannerService  # noqa: E402
 from backend.app.cycle_service import UnifiedCycleService  # noqa: E402
 from backend.app.data_assembler import SnapshotAssembler  # noqa: E402
+from backend.app.evaluation_service import EvaluationAndPaperService  # noqa: E402
 from backend.app.portfolio_service import PortfolioLedgerService  # noqa: E402
 from backend.app.providers import build_default_providers  # noqa: E402
 
@@ -50,12 +51,17 @@ class ArfezStage1Service:
             prompt_manifest_version=str(manifest.get("manifest_version", "UNKNOWN")),
         )
         self._portfolio = PortfolioLedgerService(self._bundle.raw)
+        self._evaluation = EvaluationAndPaperService(
+            conn=self._portfolio._store.conn,
+            lock=self._portfolio._lock,
+            cfg=self._bundle.raw,
+        )
 
     def get_health(self) -> Dict[str, Any]:
         locks = config_loader.verify_immutable_security_locks(self._bundle.raw)
         return {
             "status": "OK",
-            "stage": "STAGE_4_PORTFOLIO_LEDGER_AND_RISK_GATES",
+            "stage": "STAGE_5_EVALUATION_WALKFORWARD_AND_PAPER_GATE",
             "canonical_python_root": "arfez_repo/",
             "config_hash": self._bundle.config_hash,
             "locks_verified": all(
@@ -267,6 +273,26 @@ class ArfezStage1Service:
 
     def evaluate_kill_switch(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self._portfolio.evaluate_kill_switch(payload)
+
+    def evaluate_forecasts_vs_realized(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        pairs = payload.get("pairs", [])
+        if not isinstance(pairs, list):
+            raise ValueError("pairs must be a list")
+        return self._evaluation.evaluate_forecasts_vs_realized(pairs)
+
+    def run_walk_forward_check(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        obs = payload.get("observations", [])
+        if not isinstance(obs, list):
+            raise ValueError("observations must be a list")
+        is_w = int(payload.get("is_window", 126))
+        oos_w = int(payload.get("oos_window", 63))
+        return self._evaluation.run_walk_forward(obs, is_window=is_w, oos_window=oos_w)
+
+    def record_paper_signal(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._evaluation.record_paper_signal(payload)
+
+    def get_paper_gate_evaluation(self, kill_switch_state: str = "NORMAL") -> Dict[str, Any]:
+        return self._evaluation.get_paper_gate_evaluation(kill_switch_state=kill_switch_state)
 
     def build_reproducible_decision_envelope(
         self,

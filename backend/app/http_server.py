@@ -36,6 +36,8 @@ def dispatch_request(service: ArfezStage1Service, method: str, path: str, body: 
             return 200, service.get_portfolio()
         if path == "/api/portfolio/reconciliation":
             return 200, service.get_portfolio_reconciliation()
+        if path == "/api/paper/gate":
+            return 200, service.get_paper_gate_evaluation()
         return 404, {"error": "NOT_FOUND", "path": path}
 
     if method == "POST":
@@ -66,6 +68,12 @@ def dispatch_request(service: ArfezStage1Service, method: str, path: str, body: 
                 return 200, service.evaluate_var_es(payload)
             if path == "/api/risk/kill-switch":
                 return 200, service.evaluate_kill_switch(payload)
+            if path == "/api/evaluation/forecasts":
+                return 200, service.evaluate_forecasts_vs_realized(payload)
+            if path == "/api/evaluation/walk-forward":
+                return 200, service.run_walk_forward_check(payload)
+            if path == "/api/paper/signals":
+                return 200, service.record_paper_signal(payload)
             if path == "/api/gates/paper-status":
                 return 200, service.get_paper_gate_status(str(payload.get("kill_switch_state", "NORMAL")))
         except ContractValidationError as exc:
