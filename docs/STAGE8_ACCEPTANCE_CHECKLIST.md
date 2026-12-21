@@ -14,13 +14,13 @@
 |---:|---|---|---|
 | **0** | Eski referans temizliği (`arfez_live/`, `arfez_workspace/`, `2112026_*`, `PROMPT_GOOGLE_AI_3.md`) | `LOCAL_VERIFIED` | `src/` içinde 0 eski referans kaldı |
 | **1** | Backend iskeleti & Tek Veri Sözlüğü (`CanonicalSnapshot`, `DecisionSnapshot`, kilit/PIT doğrulama) | `LOCAL_VERIFIED` | `backend/tests/test_stage1_backend.py` |
-| **2** | 6 veri sağlayıcı adaptörü (SEC EDGAR, OHLCV, News, Macro, Analyst, L1 NBBO) + `SnapshotAssembler` + `DataSanityGuard` | `LOCAL_VERIFIED` (fail-closed) | Dış API anahtarı olmadan `429/403` ve `DATA_UNAVAILABLE` güvenli düşüşü testli |
-| **3** | AL tarama servisi (`BuyScannerService`) + birleşik AL/SAT döngüsü (`UnifiedCycleService`) | `LOCAL_VERIFIED` | `ODR-15`/`ODR-16` kilitlerine saygılı; aynı `CanonicalSnapshot` paylaşılır |
-| **4** | Portföy defteri (`PortfolioLedgerService`), Altın Kural, `VarEsEngine`, `KillSwitchEngine`, PostgreSQL 15+ DDL | `LOCAL_VERIFIED` (SQLite + DDL) | `0001_arfez_v71_postgres_schema.sql` hazır; canlı PG bağlantısı bekliyor |
+| **2** | 6 veri sağlayıcı adaptörü (SEC EDGAR, OHLCV, News, Macro, Analyst, L1 NBBO) + `SnapshotAssembler` + `DataSanityGuard` | `PARTIAL_FAIL_CLOSED` | OHLCV & SEC adaptörleri mevcut ancak canlı doğrulama bekliyor; Haber/Makro/Analist ve lisanslı L1 NBBO canlı eşlemeleri eksik |
+| **3** | AL tarama servisi (`BuyScannerService`) + birleşik AL/SAT döngüsü (`UnifiedCycleService`) | `LOCAL_VERIFIED` | `ODR-15`/`ODR-16` kilitlerine saygılı; aynı `CanonicalSnapshot` paylaşılır (40 hisse canlı veriyle uçtan uca henüz bağlı değil) |
+| **4** | Portföy defteri (`PortfolioLedgerService`), Altın Kural, `VarEsEngine`, `KillSwitchEngine`, PostgreSQL 15+ DDL | `LOCAL_SQLITE_MEM / PG_PENDING` | `backend/app/portfolio_service.py:65` varsayılanı `:memory:` (`ARFEZ_SQLITE_DB_PATH` verilmezse restart'ta veri kaybolur); `0001_arfez_v71_postgres_schema.sql` hazır, canlı PG adaptörü yok |
 | **5** | Tahmin değerlendirme, walk-forward kontrolü & kalıcı `PaperTradingGate` | `LOCAL_VERIFIED` | `EF` dürüstlük kuralı, `ODR-02`/`ODR-11` kilitleri korunur |
 | **6** | Manuel A0–A5 görev dağıtım zarfı, `PROMPT_MANIFEST.json` SHA-256 doğrulama & DB rapor arşivi | `LOCAL_VERIFIED` | `8/8` prompt dosyası SHA-256 birebir doğrulandı |
-| **7** | 5 React ekranının `/api/*` uçlarına bağlanması + Vite `/api` proxy | `LOCAL_VERIFIED` | `vite build` ve `tsc --noEmit` hatasız; çevrimdışı modda dürüst uyarı |
-| **8** | Uçtan uca kabul kontrol listesi, README güncellemesi ve `PROJECT_OWNER` onay paketi | `LOCAL_VERIFIED / SHADOW_RUN_PENDING` | Bu belge + güncel `README.md` |
+| **7** | 5 React ekranının `/api/*` uçlarına bağlanması + Vite `/api` proxy | `PARTIAL_API_CONNECTED` | Görev dağıtımı, arşiv ve kilitlerde API bağlı; `OverviewTab` ve `WatchlistTab` bağlantı/defter/sağlayıcı özetini API'den alır ancak ana portföy rakamları (`PORTFOLIO_SNAPSHOT`) ve 40 hisse fiyat tablosu (`WATCHLIST_40`) hâlâ statiktir |
+| **8** | Uçtan uca kabul kontrol listesi, `EK-P` 7/24 çalışma mimarisi ve `PROJECT_OWNER` onay paketi | `LOCAL_VERIFIED / SHADOW_RUN_PENDING` | Bu belge + `ARFEZ_AI_v7.1.md (EK-P)` + `docs/ALWAYS_ON_24_7_ARCHITECTURE.md` + güncel `README.md` |
 
 ---
 
@@ -76,12 +76,22 @@ ENABLE_S_VALUATION=false
 
 Aşağıdaki maddeler **bu konteynerde mevcut olmadığından doğrulanmış sayılmaz** ve üretime / uzun süreli gölge çalışmaya geçiş öncesi tamamlanmalıdır:
 
-1. **PostgreSQL 15+ Kurulumu ve Eşzamanlılık:** `backend/migrations/0001_arfez_v71_postgres_schema.sql` dosyasının gerçek PostgreSQL 15+ örneğinde çalıştırılması, `SELECT ... FOR UPDATE / SKIP LOCKED` ve otomatik yedekleme / felaket kurtarma testleri.
+1. **PostgreSQL 15+ Gerçek Adaptörü ve Kalıcılık:** `0001_arfez_v71_postgres_schema.sql` dosyasının gerçek PostgreSQL 15+ örneğinde çalıştırılması, `:memory:` SQLite varsayılanının üretim/gölge modda yasaklanması, `SELECT ... FOR UPDATE / SKIP LOCKED` ve otomatik yedekleme / felaket kurtarma testleri.
 2. **Üretim Python Çalışma Zamanı:** `fastapi`, `uvicorn`, `pydantic`, `pyyaml` paketlerinin kurulması ve `uvicorn backend.app.main:app` arkasında kimlik doğrulama / HTTPS / rate-limit katmanının devreye alınması.
 3. **Canlı Veri Sağlayıcı Kimlik Bilgileri:** SEC EDGAR (`User-Agent` + CIK eşlemesi), OHLCV, haber, makro/ekonomik takvim, analist ve lisanslı L1 NBBO/spread akışlarının bağlanması ve PIT `available_at <= decision_time_utc` doğrulaması.
 4. **HSM Ed25519 Yetkilendirme:** `HSM_ED25519_CAPABILITY_VERIFIED=False` (mevcut durum simülasyon backend'idir).
-5. **Uzun Süreli Paper Trading Gölge Çalışması:** Gerçek piyasa verisiyle `PaperTradingGate` sinyal biriktirme ve gerçekleşen dolumlarla `EF` ölçümü (sahte `EF=1.0` yasaktır).
-6. **GitHub Uzak Depo Gönderimi:** Bu ortamda GitHub yazma belirteci yoktur; değişikliklerin `PROJECT_OWNER` tarafından manuel incelenip `main` / ilgili dala gönderilmesi gerekir.
+5. **7/24 Çalışma Servisi (`EK-P`):** Sürekli ayakta kalan `Scheduler`, `Worker`, `Watchdog`, otomatik yeniden başlatma, alarm ve ev sunucusu (UPS + otomatik başlatma) / VPS kurulumu henüz kodlanmamıştır (`docs/ALWAYS_ON_24_7_ARCHITECTURE.md`).
+6. **Uzun Süreli Paper Trading Gölge Çalışması:** Gerçek piyasa verisiyle `PaperTradingGate` sinyal biriktirme ve gerçekleşen dolumlarla `EF` ölçümü (sahte `EF=1.0` yasaktır).
+7. **GitHub Uzak Depo Gönderimi:** Bu ortamda GitHub yazma belirteci yoktur; değişikliklerin `PROJECT_OWNER` tarafından manuel incelenip `main` / ilgili dala gönderilmesi gerekir.
+
+### Sonraki Uygulama Sırası (`EK-P.6`)
+1. PostgreSQL 15+ gerçek adaptörü ve kalıcı kayıt sistemi.
+2. Veri sağlayıcıların gerçek bağlantılarının tamamlanması.
+3. AL/SAT taramasının 40 hisse evreniyle uçtan uca çalışması.
+4. React arayüzünün statik verilerden tamamen kurtarılması.
+5. 7/24 `Scheduler`, `Worker`, `Watchdog` ve otomatik yeniden başlatma.
+6. Güvenlik, yedekleme, alarm ve erişim kontrolü.
+7. Uzun süreli canlı veriyle Paper/Shadow gölge çalışma.
 
 ---
 

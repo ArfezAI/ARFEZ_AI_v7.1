@@ -1,8 +1,9 @@
 # ARFEZ AI v7.1 — Uygulama Geliştirme Deposu
 
-> **Tek Bağlayıcı Şartname (SSOT):** [`ARFEZ_AI_v7.1.md`](./ARFEZ_AI_v7.1.md)  
+> **Tek Bağlayıcı Şartname (SSOT):** [`ARFEZ_AI_v7.1.md`](./ARFEZ_AI_v7.1.md) *(7/24 çalışma eki: `EK-P`)*  
 > **SSOT Eşikler & Kilitler:** [`arfez_repo/config/thresholds.yaml`](./arfez_repo/config/thresholds.yaml)  
 > **Mimari Plan:** [`docs/TECHNICAL_ARCHITECTURE_AND_GAP_PLAN.md`](./docs/TECHNICAL_ARCHITECTURE_AND_GAP_PLAN.md)  
+> **7/24 İşletim Mimarisi:** [`docs/ALWAYS_ON_24_7_ARCHITECTURE.md`](./docs/ALWAYS_ON_24_7_ARCHITECTURE.md)  
 > **Aşama 8 Kabul Listesi:** [`docs/STAGE8_ACCEPTANCE_CHECKLIST.md`](./docs/STAGE8_ACCEPTANCE_CHECKLIST.md)  
 > **Çalışma Modu:** `MANUAL_AGENT_DISPATCH` · `auto_orchestration: DISABLED` · **Nihai Yetki:** `PROJECT_OWNER`
 
@@ -77,7 +78,8 @@ python3 -m unittest backend/tests/test_stage1_backend.py backend/tests/test_stag
 ## Mevcut Sınırlar ve Dürüst Kapsam
 
 - **Doğrulanan kapsam:** Yerel Python 3.11 + SQLite simülasyonu, `backend/` testleri (`32/32`), `arfez_repo/` testleri (`104/105`), `prompts/` SHA-256 manifesti (`8/8`) ve React/TypeScript derlemesi (`npm run lint` + `npm run build`).
-- **Dış gölge çalışma bekleyenler:** Canlı PostgreSQL 15+ kurulumu (`backend/migrations/0001_arfez_v71_postgres_schema.sql`), lisanslı canlı piyasa veri akışları (SEC EDGAR, OHLCV, Haber, Makro, Analist, L1 NBBO), HSM Ed25519 anahtar altyapısı, uzun süreli Paper Trading gölge çalışması ve uzak GitHub depo senkronizasyonu.
+- **Mevcut kısmi/eksik alanlar:** `PortfolioLedgerService` varsayılanı `:memory:` SQLite'tır (`ARFEZ_SQLITE_DB_PATH` verilmezse yeniden başlatmada veri kaybolur). `OverviewTab` ve `WatchlistTab` ana rakam/fiyat tablolarında hâlâ statik oturum verisi (`PORTFOLIO_SNAPSHOT` / `WATCHLIST_40`) gösterir.
+- **Dış gölge çalışma bekleyenler:** Canlı PostgreSQL 15+ adaptörü ve kurulumu (`backend/migrations/0001_arfez_v71_postgres_schema.sql`), lisanslı canlı piyasa veri akışları (SEC EDGAR, OHLCV, Haber, Makro, Analist, L1 NBBO), 7/24 `Scheduler/Worker/Watchdog` servisi (`EK-P`), HSM Ed25519 anahtar altyapısı, uzun süreli Paper Trading gölge çalışması ve uzak GitHub depo senkronizasyonu.
 
 ---
 

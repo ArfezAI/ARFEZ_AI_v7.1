@@ -13840,4 +13840,70 @@ Aşağıdaki tüm formüller (`F-01`..`F-17`), her madde için **11 zorunlu alan
 
 ---
 
+# EK-P — 7/24 SÜREKLİ ÇALIŞMA, GÖREV ZAMANLAYICI, İZLEME VE EV SUNUCUSU / VPS İŞLETİM MİMARİSİ
+
+> **Ek Statüsü:** `CANONICAL_INFRASTRUCTURE_ADDENDUM` *(Yatırım motoru formüllerine, `EK-F` eşiklerine, `ODR-01`–`ODR-18` kayıtlarına ve 8/8 değişmez güvenlik kilidine **DOKUNMAZ**).*  
+> **Eşlik Eden Tasarım Belgesi:** `docs/ALWAYS_ON_24_7_ARCHITECTURE.md`
+
+## P.1. Temel İlke: "7/24 Açık Servis" ≠ "7/24 Alım-Satım"
+
+`ARFEZ AI v7.1` işletim mimarisinde iki kavram kesin olarak ayrılır:
+
+1. **7/24 Servis Sürekliliği (Always-On):** Web arayüzü, API katmanı, veritabanı, görev zamanlayıcı (`Scheduler`), arka plan işleyici (`Worker`), risk/Kill Switch gözetmeni ve izleme/alarm katmanı sürekli ayakta tutulur; çökme veya yeniden başlatma sonrasında servisler otomatik başlar ve kalıcı veritabanından (`PostgreSQL 15+`) durumunu eksiksiz geri yükler.
+2. **Takvim Tabanlı Görev Yürütme (Market-Calendar Driven):** Piyasa verisi çekme, `AL/SAT` taraması ve değerlendirme görevleri **yalnızca ilgili borsanın işlem takvimine (`NYSE/NASDAQ` resmî seans saatleri ve tatil takvimi)** göre tetiklenir. Piyasa kapalıyken sahte fiyat, yapay sinyal veya emir üretilmez; yalnızca bakım, veri mutabakatı, yedekleme, sağlık kontrolü ve gecikmeli bilanço/haber tarama görevleri yürütülür.
+
+## P.2. Değişmez Yönetişim ve Güvenlik Sınırları (7/24 Modda Dahi Geçerli)
+
+- **8/8 Güvenlik Kilidi Korunur:** `LIVE_EXECUTION_ALLOWED=false`, `AUTO_EXECUTE_DEFAULT=false`, `PHASE_1_CORE_ONLY=true`, `ENABLE_PYRAMIDING=false`, `ENABLE_ASYMMETRIC_TPSL=false`, `ENABLE_CAPITAL_ROTATION=false`, `ENABLE_S_VOLUME_INST=false`, `ENABLE_S_VALUATION=false`.
+- **Otomatik Ajan Orkestrasyonu Kapalıdır:** 7/24 çalışan `Scheduler/Worker`, **`A0–A5` LLM ajanlarını kendi başına zincirleyip çalıştırmaz**. `MANUAL_AGENT_DISPATCH`, `auto_orchestration: DISABLED` ve `PROJECT_OWNER` nihai otoritesi aynen korunur.
+- **`null == OWNER_APPROVAL_PENDING == LOCKED`:** Scheduler veya Worker, `null` durumdaki eşikleri (`ODR-02`, `ODR-03`, `ODR-04`, `ODR-11`, `ODR-14`–`ODR-17`) varsayılan değerle doldurmaz; ilgili kapı kapalı kalır.
+- **Kill Switch Takvim Sıfırlaması Yasaktır:** Hafta sonu, yeni işlem haftası veya servis yeniden başlatması `LATCHED` durumundaki Kill Switch'i otomatik olarak `NORMAL`'e döndürmez (`CALENDAR_RESET=False`).
+- **Altın Kural & Kalıcılık Zorunluluğu:** `fill_ledger` satırı olmadan `positions`/`cash_ledger` asla değişmez. **7/24 işletimde bellek-içi (`:memory:`) veritabanı yasaktır**; üretim ve sürekli gölge çalışmada kalıcı **`PostgreSQL 15+`** zorunludur (`SQLite` yalnızca izole yerel geliştirme/testte dosya yolu tanımlı olarak kullanılabilir).
+
+## P.3. 7/24 Hedef Bileşen Mimarisi
+
+```text
+Web Arayüzü (React/Vite — bilgisayar & telefon)
+        │  HTTPS + Auth/RBAC
+API Katmanı (FastAPI — uvicorn / ters vekil)
+        │
+7/24 Çalışma Servisi (Sürekli Ayakta + Watchdog / Auto-Restart)
+  ├── Scheduler      : NYSE/NASDAQ takvimine göre idempotent iş üretimi
+  ├── Worker         : Kalıcı iş kuyruğundan (SELECT ... FOR UPDATE SKIP LOCKED)
+  │                    veri toplama, PIT/Sanity, AL/SAT tarama ve değerlendirme
+  ├── Risk Watchdog  : Kesintisiz Kill Switch, bayat veri ve kilit bütünlüğü denetimi
+  └── Monitoring     : Sağlık uçları, heartbeat, hata eşiği alarmları, günlük özet
+        │
+PostgreSQL 15+ (Tek Kalıcı Kaynak — Append-Only Audit Zinciri & İş Kuyruğu)
+```
+
+## P.4. Piyasa Takvimi Bazlı Görev Matrisi
+
+| Zaman Dilimi (`UTC / TRT / ET`) | Görev Türü | Davranış | Yasak / Fail-Closed Kuralı |
+|---|---|---|---|
+| **Sürekli (1–5 dk)** | Watchdog & Heartbeat | API, DB, kuyruk derinliği, disk, `config_hash` ve 8 kilit doğrulaması | Kilit sapması veya DB kopması → kritik alarm + tüm tarama işleri `HALT` |
+| **Seans Öncesi (NYSE `08:00–09:30 ET`)** | Veri Hazırlık & SEC/Haber | Önceki kapanış, split/temettü, SEC `available_at`, bilanço/makro takvimi ve `CanonicalSnapshot` oluşturma | `DATA_UNAVAILABLE` veya karantina barı → ilgili sembol `WAIT("DATA_QUALITY")` |
+| **Seans İçi (NYSE `09:30–16:00 ET`)** | İzleme & Risk/SAT Döngüsü | Yapılandırılmış lisanslı akış varsa L1/NBBO, `KillSwitch`, `SellEngine` ve `BuyScannerService` döngüsü | Lisanslı NBBO yoksa spread/maliyet hesabı üretilmez; gerçek emir **gönderilmez** |
+| **Seans Sonrası (NYSE `16:15–18:00 ET`)** | Kapanış Mutabakatı & Değerlendirme | Günlük kapanış anlık görüntüsü, `forecasts` vs realized eşleştirme, `PaperTradingGate` kontrolü | `EF=1.0` uydurulmaz; eksik dolum `NOT_OBSERVED` kalır |
+| **Hafta Sonu & Borsa Tatilleri** | Bakım & Yedekleme | `pg_dump` yedekleme, `audit_chain` SHA-256 doğrulama, `PROMPT_MANIFEST.json` bütünlük kontrolü | Yapay piyasa verisi veya yeni alım sinyali üretilmez; hafta sonu bayatlık kuralı açık `ODR` olarak korunur |
+
+## P.5. Dağıtım Seçenekleri (Ev Bilgisayarı → VPS Geçiş Yolu)
+
+1. **Faz A — Yerel Ev Sunucusu:** Tek makinede `PostgreSQL 15+` + `FastAPI` + `Scheduler/Worker` (ör. Docker Compose `restart: unless-stopped` veya Windows Görev Zamanlayıcı/servis sarmalayıcı). Zorunlu fiziksel şartlar: kesintisiz güç kaynağı (**UPS**), uyku/hazırda bekletme kapalı, işletim sistemi yeniden açılışında otomatik servis başlatma, sabit yerel/VPN erişim ve şifreli uzak yedekleme.
+2. **Faz B — VPS / Yönetilen Sunucu:** Aynı konteyner ve `0001_arfez_v71_postgres_schema.sql` migration seti değişiklik gerektirmeden bulut/VPS ortamına taşınır; dış ağ erişimi ters vekil (`TLS`), firewall ve güçlü kimlik doğrulama arkasında tutulur.
+
+## P.6. Zorunlu Kabul Ölçütleri ve Öncelikli Uygulama Sırası
+
+7/24 üretim/gölge çalışmaya geçişte şu **7 adımlı sıra** izlenir:
+
+1. **PostgreSQL 15+ gerçek adaptörü ve kalıcı kayıt sistemi** (`:memory:` varsayılanının kaldırılması, `SKIP LOCKED` iş kuyruğu, migration).
+2. **Veri sağlayıcıların gerçek bağlantıları** (OHLCV, SEC EDGAR, Haber, Makro, Analist ve lisanslı L1 NBBO).
+3. **AL/SAT taramasının 40 hisse evreniyle uçtan uca çalışması** (tek `CanonicalSnapshot` üzerinden).
+4. **React arayüzünün statik oturum verilerinden tamamen arındırılması** (tüm portföy/40 hisse alanları canlı DB/API'den).
+5. **7/24 `Scheduler`, `Worker`, `Watchdog` ve otomatik yeniden başlatma** altyapısı.
+6. **Güvenlik, kimlik doğrulama, otomatik yedekleme, alarm ve erişim kontrolü**.
+7. **Uzun süreli canlı veriyle Paper/Shadow gölge çalışma** (`PaperTradingGate` kabul ölçümü).
+
+---
+
 **ARFEZ AI v7.1 (`ARFEZ_AI_v7.1.md`) — Bu doküman yatırım tavsiyesi içermez. Deneysel araştırma sistemidir. Tüm açık `OWNER_DECISION_REQUIRED` maddeleri ve Öncelik 7 kararları `PROJECT_OWNER` (Proje Sahibi / Yetkili Karar Mercii) imzası olmadan yürürlüğe alınmaz.**
