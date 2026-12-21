@@ -1,0 +1,190 @@
+"""ARFEZ AI v7.1 — Stage 1 Application Services wrapping canonical arfez_repo/."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ARFEZ_REPO_PATH = REPO_ROOT / "arfez_repo"
+THRESHOLDS_PATH = ARFEZ_REPO_PATH / "config" / "thresholds.yaml"
+PROMPTS_DIR = REPO_ROOT / "prompts"
+MANIFEST_PATH = PROMPTS_DIR / "PROMPT_MANIFEST.json"
+
+if str(ARFEZ_REPO_PATH) not in sys.path:
+    sys.path.insert(0, str(ARFEZ_REPO_PATH))
+
+from arfez.core import config_loader, gates, pit_guard  # noqa: E402
+from backend.app.contracts import (  # noqa: E402
+    CanonicalSnapshot,
+    ContractValidationError,
+    DecisionSnapshot,
+)
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class ArfezStage1Service:
+    """Read-only Stage 1 facade over canonical arfez_repo core modules."""
+
+    def __init__(self) -> None:
+        self._bundle = config_loader.load_thresholds(THRESHOLDS_PATH, enforce_locks=True)
+
+    def get_health(self) -> Dict[str, Any]:
+        locks = config_loader.verify_immutable_security_locks(self._bundle.raw)
+        return {
+            "status": "OK",
+            "stage": "STAGE_1_BACKEND_AND_DATA_CONTRACTS",
+            "canonical_python_root": "arfez_repo/",
+            "config_hash": self._bundle.config_hash,
+            "locks_verified": all(
+                locks.get(k) == v
+                for k, v in {
+                    "LIVE_EXECUTION_ALLOWED": False,
+                    "AUTO_EXECUTE_DEFAULT": False,
+                    "PHASE_1_CORE_ONLY": True,
+                    "ENABLE_PYRAMIDING": False,
+                    "ENABLE_ASYMMETRIC_TPSL": False,
+                    "ENABLE_CAPITAL_ROTATION": False,
+                    "ENABLE_S_VOLUME_INST": False,
+                    "ENABLE_S_VALUATION": False,
+                }.items()
+            ),
+            "live_execution_allowed": False,
+            "auto_execute_default": False,
+            "database_mode": "LOCAL_STAGE1_NO_PROD_PG_YET",
+        }
+
+    def get_locks_and_config(self) -> Dict[str, Any]:
+        locks = config_loader.verify_immutable_security_locks(self._bundle.raw)
+        return {
+            "source_path": str(THRESHOLDS_PATH.relative_to(REPO_ROOT)),
+            "config_hash": self._bundle.config_hash,
+            "immutable_security_locks": locks,
+            "null_policy": "null == OWNER_APPROVAL_PENDING == LOCKED",
+            "live_execution_allowed": False,
+        }
+
+    def get_rotation_status(self) -> Dict[str, Any]:
+        locks = config_loader.verify_immutable_security_locks(self._bundle.raw)
+        enabled = bool(locks.get("ENABLE_CAPITAL_ROTATION", False))
+        return {
+            "module": "arfez.core.rotation_engine",
+            "enable_capital_rotation": enabled,
+            "status": "LOCKED" if not enabled else "ENABLED",
+            "note": "Phase-1 core lock keeps capital rotation disabled unless PROJECT_OWNER approves.",
+        }
+
+    def get_paper_gate_status(self, kill_switch_state: str = "NORMAL") -> Dict[str, Any]:
+        gate = gates.PaperTradingGate()
+        can_unlock, reason = gate.can_unlock_live(kill_switch_state=kill_switch_state)
+        return {
+            "module": "arfez.core.gates.PaperTradingGate",
+            "kill_switch_state": kill_switch_state,
+            "can_unlock_live": can_unlock,
+            "reason": reason,
+            "live_execution_lock": False,
+            "signals_recorded": len(getattr(gate, "signals", [])),
+        }
+
+    def get_prompt_manifest_verification(self) -> Dict[str, Any]:
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        checks: List[Dict[str, Any]] = []
+        all_match = True
+        for item in manifest.get("prompts", []):
+            fn = item["new_prompt_file"]
+            path = PROMPTS_DIR / fn
+            exists = path.exists()
+            actual_sha = _sha256_file(path) if exists else None
+            expected_sha = item.get("new_prompt_sha256")
+            matched = bool(exists and actual_sha == expected_sha)
+            if not matched:
+                all_match = False
+            checks.append(
+                {
+                    "agent_id": item["agent_id"],
+                    "prompt_file": fn,
+                    "exists": exists,
+                    "expected_sha256": expected_sha,
+                    "actual_sha256": actual_sha,
+                    "sha256_match": matched,
+                }
+            )
+        return {
+            "manifest_version": manifest.get("manifest_version"),
+            "dispatch_mode": manifest.get("dispatch_mode"),
+            "auto_orchestration": manifest.get("auto_orchestration"),
+            "workflows": manifest.get("workflows"),
+            "a0_report_standard": manifest.get("a0_report_standard"),
+            "all_prompt_hashes_verified": all_match,
+            "checks": checks,
+        }
+
+    def get_governance_agents(self) -> Dict[str, Any]:
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        return {
+            "dispatch_mode": manifest.get("dispatch_mode", "MANUAL_AGENT_DISPATCH"),
+            "auto_orchestration": manifest.get("auto_orchestration", "DISABLED"),
+            "normative_authority": manifest.get("normative_authority", "PROJECT_OWNER"),
+            "workflows": manifest.get("workflows", {}),
+            "agents": [
+                {
+                    "agent_id": p["agent_id"],
+                    "prompt_file": f"prompts/{p['new_prompt_file']}",
+                    "fixed_output_report": p["fixed_output_report"],
+                    "role_in_mod2": p.get("role_in_mod2", "CORE_CHAIN"),
+                    "next_agent": p.get("next_agent"),
+                }
+                for p in manifest.get("prompts", [])
+            ],
+        }
+
+    def validate_canonical_snapshot(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        snapshot = CanonicalSnapshot.from_payload(payload)
+        return {
+            "status": "VALID",
+            "snapshot": snapshot.to_dict(),
+        }
+
+    def run_pit_check(self, packet: Dict[str, Any], stale_threshold_hours: float = 24.0) -> Dict[str, Any]:
+        result = pit_guard.validate_central_data_packet(
+            packet,
+            stale_threshold_hours=stale_threshold_hours,
+            require_timezone=True,
+        )
+        return {
+            "module": "arfez.core.pit_guard.validate_central_data_packet",
+            "is_valid": getattr(result, "is_valid", False),
+            "status": getattr(result, "status", "UNKNOWN"),
+            "reasons": list(getattr(result, "reasons", [])),
+            "stale_threshold_hours": stale_threshold_hours,
+            "open_note": "Weekend (Sunday) 24h stale rule remains OWNER_DECISION_REQUIRED per spec.",
+        }
+
+    def build_reproducible_decision_envelope(
+        self,
+        decision_id: str,
+        snapshot: CanonicalSnapshot,
+        gate_results: Dict[str, Any],
+        decision: str,
+        model_version: str = "NONE_DETERMINISTIC_RULE_ENGINE",
+        engine_version: str = "STAGE_1_LOCAL",
+    ) -> DecisionSnapshot:
+        locks = config_loader.verify_immutable_security_locks(self._bundle.raw)
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        return DecisionSnapshot(
+            decision_id=decision_id,
+            snapshot_id=snapshot.snapshot_id,
+            data_snapshot_sha256=snapshot.data_snapshot_sha256,
+            config_hash=self._bundle.config_hash,
+            engine_version=engine_version,
+            prompt_manifest_version=str(manifest.get("manifest_version", "UNKNOWN")),
+            model_version=model_version,
+            active_locks=locks,
+            gate_results=gate_results,
+            decision=decision,
+        )

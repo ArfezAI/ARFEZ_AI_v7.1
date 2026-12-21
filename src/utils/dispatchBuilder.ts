@@ -166,7 +166,7 @@ Manuel görev sırası: **\`A0\` (Başlangıç) → \`A1\` → \`A2\` (\`A1\` g�
 ## 7.5. Bölüm 90 Durum Etiketleri Özeti ve Sonraki Adım
 - **Aktif Etiketler:** \`CANONICAL_RULE\` · \`OWNER_DECISION_REQUIRED\` · \`DATA_UNAVAILABLE\` · \`RUNTIME_UNVERIFIED\` · \`NOT_VERIFIED\` · \`VERIFIED\` *(yalnız borsa kotasyonu web doğrulaması ve yerel mock test suite için)*
 - **PROJECT_OWNER İçin İlk Adım:**
-  1. **A1** görev zarfını ayrı bir Google AI Studio / Gemini oturumuna kopyalayıp çalıştırın (\`21122026_GOOGLE.md\`).
+  1. **A1** görev zarfını ayrı bir Google AI Studio / Gemini oturumuna kopyalayıp çalıştırın (\`YYYYMMDD_A1_REPORT.md\`).
   2. Gelen \`A1\` raporunu paneldeki **“A1–A5 Görev Dağıtımı”** sekmesine yapıştırarak \`A2\` zarfını otomatik doldurun; aynı şekilde \`A3 → A4 → A5\` zincirini tamamlayın.
   3. İsteğe bağlı olarak \`GOOGL\` adet/ortalama maliyetini, \`"16.11"\` etiketinin anlamını ve \`ASELS\` ₺19,27 farkını netleştirin; **\`ACHR\`** ve **\`TE\`** için $5 kapısı altı nedeniyle evren dışı bırakma onayınızı verin.
 `;

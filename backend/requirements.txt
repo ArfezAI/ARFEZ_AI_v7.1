@@ -1,0 +1,9 @@
+# Production dependencies for FastAPI OpenAPI deployment.
+# NOTE: backend/app/contracts.py, services.py, and http_server.py run on
+# pure Python 3.11 stdlib with zero required external packages.
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.8.0
+PyYAML>=6.0.1
+numpy>=1.26.0
+pytest>=8.0.0

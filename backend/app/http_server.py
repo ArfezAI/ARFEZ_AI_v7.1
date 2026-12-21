@@ -1,0 +1,112 @@
+"""ARFEZ AI v7.1 — Zero-dependency Stage 1 HTTP JSON API Server (Python 3.11 stdlib).
+
+Run locally:
+    python3 -m backend.app.http_server --port 8000
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, Tuple
+from urllib.parse import urlparse
+
+from backend.app.contracts import ContractValidationError
+from backend.app.services import ArfezStage1Service
+
+
+def dispatch_request(service: ArfezStage1Service, method: str, path: str, body: Dict[str, Any] | None = None) -> Tuple[int, Dict[str, Any]]:
+    payload = body or {}
+    if method == "GET":
+        if path == "/api/health":
+            return 200, service.get_health()
+        if path == "/api/config/locks":
+            return 200, service.get_locks_and_config()
+        if path == "/api/governance/agents":
+            return 200, service.get_governance_agents()
+        if path == "/api/governance/manifest":
+            return 200, service.get_prompt_manifest_verification()
+        if path == "/api/gates/paper-status":
+            return 200, service.get_paper_gate_status()
+        if path == "/api/rotation/status":
+            return 200, service.get_rotation_status()
+        return 404, {"error": "NOT_FOUND", "path": path}
+
+    if method == "POST":
+        try:
+            if path == "/api/data/canonical/validate":
+                return 200, service.validate_canonical_snapshot(payload)
+            if path == "/api/data/pit-check":
+                packet = payload.get("packet", payload)
+                stale_hours = float(payload.get("stale_threshold_hours", 24.0))
+                return 200, service.run_pit_check(packet, stale_threshold_hours=stale_hours)
+            if path == "/api/gates/paper-status":
+                return 200, service.get_paper_gate_status(str(payload.get("kill_switch_state", "NORMAL")))
+        except ContractValidationError as exc:
+            return 422, {"error": "CONTRACT_VALIDATION_ERROR", "detail": str(exc)}
+        except (TypeError, ValueError) as exc:
+            return 400, {"error": "BAD_REQUEST", "detail": str(exc)}
+        return 404, {"error": "NOT_FOUND", "path": path}
+
+    return 405, {"error": "METHOD_NOT_ALLOWED", "method": method}
+
+
+def make_handler(service: ArfezStage1Service):
+    class ArfezHandler(BaseHTTPRequestHandler):
+        def _send_json(self, code: int, data: Dict[str, Any]) -> None:
+            raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._send_json(200, {"ok": True})
+
+        def do_GET(self) -> None:  # noqa: N802
+            code, data = dispatch_request(service, "GET", urlparse(self.path).path)
+            self._send_json(code, data)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("JSON body must be an object")
+            except ValueError as exc:
+                self._send_json(400, {"error": "INVALID_JSON", "detail": str(exc)})
+                return
+            code, data = dispatch_request(service, "POST", urlparse(self.path).path, body)
+            self._send_json(code, data)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    return ArfezHandler
+
+
+def create_server(host: str = "127.0.0.1", port: int = 8000) -> ThreadingHTTPServer:
+    service = ArfezStage1Service()
+    return ThreadingHTTPServer((host, port), make_handler(service))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="ARFEZ AI v7.1 Stage 1 HTTP API")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    args = parser.parse_args()
+    server = create_server(args.host, args.port)
+    print(f"ARFEZ Stage 1 API listening on http://{args.host}:{args.port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

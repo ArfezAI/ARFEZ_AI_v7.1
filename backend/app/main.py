@@ -1,0 +1,75 @@
+"""ARFEZ AI v7.1 — Production FastAPI OpenAPI Entry Point.
+
+Shares the exact same business logic and contracts as http_server.py.
+Run when FastAPI/uvicorn are installed:
+    uvicorn backend.app.main:app --host 0.0.0.0 --port 8000
+"""
+from __future__ import annotations
+
+from typing import Any, Dict
+
+from fastapi import Body, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+
+from backend.app.contracts import ContractValidationError
+from backend.app.services import ArfezStage1Service
+
+app = FastAPI(
+    title="ARFEZ AI v7.1 API",
+    version="0.1.0-stage1",
+    description="Modular backend wrapping canonical arfez_repo/ core modules. LIVE_EXECUTION_ALLOWED=false.",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
+)
+
+service = ArfezStage1Service()
+
+
+@app.get("/api/health")
+def health() -> Dict[str, Any]:
+    return service.get_health()
+
+
+@app.get("/api/config/locks")
+def config_locks() -> Dict[str, Any]:
+    return service.get_locks_and_config()
+
+
+@app.get("/api/governance/agents")
+def governance_agents() -> Dict[str, Any]:
+    return service.get_governance_agents()
+
+
+@app.get("/api/governance/manifest")
+def governance_manifest() -> Dict[str, Any]:
+    return service.get_prompt_manifest_verification()
+
+
+@app.get("/api/gates/paper-status")
+def paper_status() -> Dict[str, Any]:
+    return service.get_paper_gate_status()
+
+
+@app.get("/api/rotation/status")
+def rotation_status() -> Dict[str, Any]:
+    return service.get_rotation_status()
+
+
+@app.post("/api/data/canonical/validate")
+def canonical_validate(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.validate_canonical_snapshot(payload)
+    except ContractValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/data/pit-check")
+def pit_check(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    packet = payload.get("packet", payload)
+    stale_hours = float(payload.get("stale_threshold_hours", 24.0))
+    return service.run_pit_check(packet, stale_threshold_hours=stale_hours)

@@ -101,20 +101,20 @@ export function LocksEvidenceTab() {
             </div>
             <div className="py-3">
               <dt className="font-medium text-emerald-700">
-                GitHub PROMPT_GOOGLE_AI_3.md ({SESSION_MANIFEST.prompt_github_lines} satır — AKTİF)
+                Kanonik PROMPT_A0.md (prompts/ — v7.1-SYNC-2026-12-21-P0)
               </dt>
               <dd className="mt-1 font-mono text-slate-600 break-all">{SESSION_MANIFEST.prompt_github_sha256}</dd>
             </div>
             <div className="py-3">
-              <dt className="font-medium text-amber-700">
-                Yerel arfez_live/PROMPT_GOOGLE_AI_3.md ({SESSION_MANIFEST.prompt_local_lines} satır — PROMPT_VERSION_MISMATCH)
+              <dt className="font-medium text-slate-600">
+                Eski Yerel Kopya (Aşama 0&apos;da kaldırıldı — tarihsel referans)
               </dt>
-              <dd className="mt-1 font-mono text-slate-600 break-all">{SESSION_MANIFEST.prompt_local_sha256}</dd>
+              <dd className="mt-1 font-mono text-slate-500 break-all">{SESSION_MANIFEST.prompt_local_sha256}</dd>
             </div>
           </dl>
 
           <p className="pt-3 border-t border-slate-200 text-xs text-slate-600 leading-relaxed">
-            Bu oturumda <span className="font-mono font-medium text-slate-900">GitHub main/PROMPT_GOOGLE_AI_3.md</span> sürümünün §4.4 (7 adımlı gömülü veri aktarım zinciri), §7 (10 bölümlü birleşik rapor şablonu) ve §8 (tek seferlik kullanıcı girdi bloğu) hükümleri uygulanmıştır.
+            Bu panel artık <span className="font-mono font-medium text-slate-900">prompts/PROMPT_A0.md</span> (`v7.1-SYNC-2026-12-21-P0`) ve <span className="font-mono font-medium text-slate-900">arfez_repo/</span> tek kaynak düzenini esas alır (`MOD 1` seçici, `MOD 2` A0→A1..A5→A0 FINAL).
           </p>
         </div>
       </section>
