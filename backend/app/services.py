@@ -22,6 +22,7 @@ from backend.app.contracts import (  # noqa: E402
     ContractValidationError,
     DecisionSnapshot,
 )
+from backend.app.agent_archive_service import AgentReportArchiveService  # noqa: E402
 from backend.app.buy_scanner import BuyScannerService  # noqa: E402
 from backend.app.cycle_service import UnifiedCycleService  # noqa: E402
 from backend.app.data_assembler import SnapshotAssembler  # noqa: E402
@@ -56,12 +57,18 @@ class ArfezStage1Service:
             lock=self._portfolio._lock,
             cfg=self._bundle.raw,
         )
+        self._agent_archive = AgentReportArchiveService(
+            conn=self._portfolio._store.conn,
+            lock=self._portfolio._lock,
+            prompts_dir=PROMPTS_DIR,
+            manifest_path=MANIFEST_PATH,
+        )
 
     def get_health(self) -> Dict[str, Any]:
         locks = config_loader.verify_immutable_security_locks(self._bundle.raw)
         return {
             "status": "OK",
-            "stage": "STAGE_5_EVALUATION_WALKFORWARD_AND_PAPER_GATE",
+            "stage": "STAGE_6_AGENT_ARCHIVE_AND_MANUAL_DISPATCH",
             "canonical_python_root": "arfez_repo/",
             "config_hash": self._bundle.config_hash,
             "locks_verified": all(
@@ -293,6 +300,18 @@ class ArfezStage1Service:
 
     def get_paper_gate_evaluation(self, kill_switch_state: str = "NORMAL") -> Dict[str, Any]:
         return self._evaluation.get_paper_gate_evaluation(kill_switch_state=kill_switch_state)
+
+    def build_agent_dispatch_packet(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._agent_archive.build_dispatch_packet(payload)
+
+    def archive_agent_report(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._agent_archive.archive_report(payload)
+
+    def list_agent_reports(self, agent_id: str | None = None, workflow_mode: str | None = None) -> Dict[str, Any]:
+        return self._agent_archive.list_reports(agent_id=agent_id, workflow_mode=workflow_mode)
+
+    def get_agent_report(self, report_id: str) -> Dict[str, Any] | None:
+        return self._agent_archive.get_report(report_id)
 
     def build_reproducible_decision_envelope(
         self,

@@ -16,7 +16,7 @@ from backend.app.services import ArfezStage1Service
 
 app = FastAPI(
     title="ARFEZ AI v7.1 API",
-    version="0.5.0-stage5",
+    version="0.6.0-stage6",
     description="Modular backend wrapping canonical arfez_repo/ core modules. LIVE_EXECUTION_ALLOWED=false.",
 )
 
@@ -203,3 +203,32 @@ def paper_record_signal(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 @app.get("/api/paper/gate")
 def paper_gate_evaluation() -> Dict[str, Any]:
     return service.get_paper_gate_evaluation()
+
+
+@app.post("/api/agents/dispatch")
+def agent_dispatch_packet(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.build_agent_dispatch_packet(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/agents/reports")
+def agent_archive_report(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return service.archive_agent_report(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/agents/reports")
+def agent_list_reports(agent_id: str | None = None, workflow_mode: str | None = None) -> Dict[str, Any]:
+    return service.list_agent_reports(agent_id=agent_id, workflow_mode=workflow_mode)
+
+
+@app.get("/api/agents/reports/{report_id}")
+def agent_get_report(report_id: str) -> Dict[str, Any]:
+    rep = service.get_agent_report(report_id)
+    if rep is None:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return rep

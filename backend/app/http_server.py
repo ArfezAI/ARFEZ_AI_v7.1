@@ -9,14 +9,21 @@ import argparse
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from backend.app.contracts import ContractValidationError
 from backend.app.services import ArfezStage1Service
 
 
-def dispatch_request(service: ArfezStage1Service, method: str, path: str, body: Dict[str, Any] | None = None) -> Tuple[int, Dict[str, Any]]:
+def dispatch_request(
+    service: ArfezStage1Service,
+    method: str,
+    path: str,
+    body: Dict[str, Any] | None = None,
+    query: Dict[str, list[str]] | None = None,
+) -> Tuple[int, Dict[str, Any]]:
     payload = body or {}
+    qs = query or {}
     if method == "GET":
         if path == "/api/health":
             return 200, service.get_health()
@@ -38,6 +45,18 @@ def dispatch_request(service: ArfezStage1Service, method: str, path: str, body: 
             return 200, service.get_portfolio_reconciliation()
         if path == "/api/paper/gate":
             return 200, service.get_paper_gate_evaluation()
+        if path == "/api/agents/reports":
+            a_id = qs.get("agent_id", [None])[0]
+            wf = qs.get("workflow_mode", [None])[0]
+            return 200, service.list_agent_reports(agent_id=a_id, workflow_mode=wf)
+        if path.startswith("/api/agents/reports/"):
+            rep_id = path[len("/api/agents/reports/"):].strip()
+            if not rep_id or "/" in rep_id:
+                return 400, {"error": "BAD_REQUEST", "detail": "Invalid report_id"}
+            rep = service.get_agent_report(rep_id)
+            if rep is None:
+                return 404, {"error": "NOT_FOUND", "report_id": rep_id}
+            return 200, rep
         return 404, {"error": "NOT_FOUND", "path": path}
 
     if method == "POST":
@@ -74,6 +93,10 @@ def dispatch_request(service: ArfezStage1Service, method: str, path: str, body: 
                 return 200, service.run_walk_forward_check(payload)
             if path == "/api/paper/signals":
                 return 200, service.record_paper_signal(payload)
+            if path == "/api/agents/dispatch":
+                return 200, service.build_agent_dispatch_packet(payload)
+            if path == "/api/agents/reports":
+                return 200, service.archive_agent_report(payload)
             if path == "/api/gates/paper-status":
                 return 200, service.get_paper_gate_status(str(payload.get("kill_switch_state", "NORMAL")))
         except ContractValidationError as exc:
@@ -104,7 +127,8 @@ def make_handler(service: ArfezStage1Service):
             self._send_json(200, {"ok": True})
 
         def do_GET(self) -> None:  # noqa: N802
-            code, data = dispatch_request(service, "GET", urlparse(self.path).path)
+            parsed = urlparse(self.path)
+            code, data = dispatch_request(service, "GET", parsed.path, query=parse_qs(parsed.query))
             self._send_json(code, data)
 
         def do_POST(self) -> None:  # noqa: N802

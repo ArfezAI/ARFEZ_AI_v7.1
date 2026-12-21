@@ -189,7 +189,7 @@ CREATE TABLE IF NOT EXISTS paper_gate_signals (
 CREATE TABLE IF NOT EXISTS agent_reports (
     report_id               TEXT PRIMARY KEY,
     agent_id                TEXT NOT NULL,
-    workflow_mode           TEXT NOT NULL CHECK (workflow_mode IN ('MOD_1_AUDIT', 'MOD_2_INVESTMENT_ANALYSIS')),
+    workflow_mode           TEXT NOT NULL CHECK (workflow_mode IN ('MOD_1_SPEC_REVIEW', 'MOD_2_INVESTMENT_ANALYSIS')),
     report_filename         TEXT NOT NULL,
     prompt_manifest_version TEXT NOT NULL,
     prompt_sha256           TEXT NOT NULL,
