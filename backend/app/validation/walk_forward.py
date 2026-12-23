@@ -1,13 +1,14 @@
-"""ARFEZ AI v7.1 — P1-1..P1-4 & P1-8 Walk-Forward Engine (189 IS / 63 OOS, Purging/Embargo, Dynamic lookahead_free)."""
+"""ARFEZ AI v7.1 — P1-1..P1-4 & P1-8 Walk-Forward Engine (189 IS / 63 OOS, Real Embargo, Panel Support, Verified Retraining & Strict PIT)."""
 from __future__ import annotations
 
 import hashlib
 import json
 import math
 import sys
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 _ARFEZ_ROOT = str(Path(__file__).resolve().parents[3] / "arfez_repo")
 if _ARFEZ_ROOT not in sys.path:
@@ -19,6 +20,7 @@ from backend.app.validation.benchmarks import (
     evaluate_equal_weight_benchmark,
     evaluate_spy_benchmark,
 )
+from backend.app.validation.pit_contract_checks import PITViolationError
 from backend.app.validation.pit_enforcer import verify_slice_pit
 from backend.app.validation.statistics import (
     compute_autocorrelations,
@@ -29,6 +31,20 @@ from backend.app.validation.strategy_protocol import FoldStrategy, LookaheadErro
 SPEC_IS_WINDOW = 189  # 9 months * 21 trading days (thresholds.yaml WALK_FORWARD_IS_MONTHS: 9)
 SPEC_OOS_WINDOW = 63  # 3 months * 21 trading days (thresholds.yaml WALK_FORWARD_OOS_MONTHS: 3)
 SPEC_MIN_OOS_FOLDS = 4  # >= 12 months total OOS (252 trading days)
+
+
+def _row_date(row: Dict[str, Any]) -> str:
+    return str(row.get("date") or row.get("asof_date") or "").strip()
+
+
+def _row_entity_key(row: Dict[str, Any]) -> str:
+    ent = row.get("security_id") or row.get("symbol")
+    return str(ent).strip().upper() if ent not in (None, "") else "__SINGLE__"
+
+
+def _sha256_canonical(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _max_drawdown(returns: Sequence[float]) -> float:
@@ -87,7 +103,7 @@ def compute_lookahead_audit(
 
 
 class PurgedEmbargoSplitter:
-    """Rolling/expanding splitter enforcing 189 IS / 63 OOS, label-horizon purging & embargo."""
+    """Rolling/expanding splitter over unique trading dates (panel-safe) enforcing real purging & post-OOS embargo."""
 
     def __init__(
         self,
@@ -112,83 +128,137 @@ class PurgedEmbargoSplitter:
             if embargo_bars is not None
             else max(5, int(math.ceil(0.01 * self.is_window)))
         )
+        if self.embargo_bars < 0:
+            raise ValueError("embargo_bars must be >= 0")
         self.mode = mode
 
     def split(self, rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Yield fold dicts containing purged train_rows, oos_rows, and overlap audit metadata."""
+        """Split observations by unique trading dates while keeping cross-sectional panel rows intact.
+
+        Enforces:
+          1. Pre-OOS label purging: removes IS rows whose label_end_date/time >= oos_start_date
+             (or within label_horizon_bars before oos_start when label_end is absent).
+          2. Post-OOS embargo: removes any training row whose trading date falls inside
+             (prior_oos_end_idx, prior_oos_end_idx + embargo_bars] for every prior fold.
+        """
         if not rows:
             raise ValueError("Cannot split empty observation list")
-        ordered = sorted(rows, key=lambda x: str(x.get("date") or x.get("asof_date")))
-        n = len(ordered)
+
+        by_date: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for r in rows:
+            d_str = _row_date(r)
+            if not d_str:
+                raise ValueError("Every observation must contain a non-empty date/asof_date")
+            by_date[d_str].append(r)
+
+        unique_dates = sorted(by_date.keys())
+        date_to_idx = {d: i for i, d in enumerate(unique_dates)}
+        n_dates = len(unique_dates)
         min_needed = self.is_window + self.oos_window
-        if n < min_needed:
+        if n_dates < min_needed:
             raise ValueError(
-                f"Insufficient observations ({n}) for is_window={self.is_window} + oos_window={self.oos_window}"
+                f"Insufficient unique trading dates ({n_dates}) for is_window={self.is_window} + oos_window={self.oos_window}"
             )
 
         folds: List[Dict[str, Any]] = []
+        prior_embargoed_dates: Set[str] = set()
         start = 0
         fold_idx = 1
-        while start + self.is_window + self.oos_window <= n:
+
+        while start + self.is_window + self.oos_window <= n_dates:
             raw_is_start = 0 if self.mode == "expanding" else start
             raw_is_end = start + self.is_window
-            oos_start = raw_is_end
-            oos_end = oos_start + self.oos_window
+            oos_start_idx = raw_is_end
+            oos_end_idx = oos_start_idx + self.oos_window  # exclusive
 
-            oos_slice = list(ordered[oos_start:oos_end])
-            oos_start_date = str(oos_slice[0].get("date") or oos_slice[0].get("asof_date"))
-            raw_is_slice = list(ordered[raw_is_start:raw_is_end])
+            is_dates = unique_dates[raw_is_start:raw_is_end]
+            oos_dates = unique_dates[oos_start_idx:oos_end_idx]
+            oos_start_date = oos_dates[0]
+            oos_end_date = oos_dates[-1]
 
-            # Purging: remove IS rows whose label horizon reaches/crosses oos_start_date
+            # Build deterministic sorted rows for IS & OOS (keeping panel entities together per date)
+            raw_is_slice: List[Dict[str, Any]] = []
+            for d in is_dates:
+                raw_is_slice.extend(sorted(by_date[d], key=_row_entity_key))
+            oos_slice: List[Dict[str, Any]] = []
+            for d in oos_dates:
+                oos_slice.extend(sorted(by_date[d], key=_row_entity_key))
+
+            # Fallback purge date cutoff when label_end_date/time is absent
+            fallback_purge_cutoff_idx = max(0, oos_start_idx - max(self.label_horizon_bars, 0))
+
             purged_is: List[Dict[str, Any]] = []
             purged_count = 0
-            horizon_gap = max(self.label_horizon_bars, 0)
-            for idx_in_is, r in enumerate(raw_is_slice):
+            embargo_removed_count = 0
+            embargo_removed_dates: Set[str] = set()
+
+            for r in raw_is_slice:
+                r_date = _row_date(r)
+                r_idx = date_to_idx[r_date]
+
+                # 1. Post-OOS embargo enforcement against all prior OOS folds
+                if r_date in prior_embargoed_dates:
+                    embargo_removed_count += 1
+                    embargo_removed_dates.add(r_date)
+                    continue
+
+                # 2. Pre-OOS label purging
                 lbl_end = r.get("label_end_date") or r.get("label_end_time")
                 if lbl_end is not None:
-                    lbl_date = str(lbl_end)[:10]
-                    if lbl_date >= oos_start_date:
+                    if str(lbl_end)[:10] >= oos_start_date:
                         purged_count += 1
                         continue
-                elif horizon_gap > 1 and (len(raw_is_slice) - idx_in_is) <= (horizon_gap - 1):
+                elif self.label_horizon_bars > 0 and r_idx >= fallback_purge_cutoff_idx:
                     purged_count += 1
                     continue
+
                 purged_is.append(r)
 
-            embargo_count = min(self.embargo_bars, max(0, n - oos_end))
-            # Check strict non-overlap
+            # Compute this fold's post-OOS embargoed dates: (oos_end_idx - 1, oos_end_idx - 1 + embargo_bars]
+            this_fold_embargo_end = min(n_dates, oos_end_idx + self.embargo_bars)
+            this_fold_embargo_dates = unique_dates[oos_end_idx:this_fold_embargo_end]
+
+            # Strict post-filter overlap & embargo verification
             overlap_free = True
+            embargo_free = True
             for r in purged_is:
+                r_date = _row_date(r)
                 lbl_end = r.get("label_end_date") or r.get("label_end_time")
                 if lbl_end is not None and str(lbl_end)[:10] >= oos_start_date:
                     overlap_free = False
-                    break
-                r_date = str(r.get("date") or r.get("asof_date"))
                 if r_date >= oos_start_date:
                     overlap_free = False
-                    break
+                if r_date in prior_embargoed_dates:
+                    embargo_free = False
 
             folds.append(
                 {
                     "fold": fold_idx,
-                    "is_start": str(raw_is_slice[0].get("date") or raw_is_slice[0].get("asof_date")),
-                    "is_end": str(purged_is[-1].get("date") or purged_is[-1].get("asof_date")) if purged_is else None,
+                    "is_start": is_dates[0],
+                    "is_end": _row_date(purged_is[-1]) if purged_is else None,
                     "oos_start": oos_start_date,
-                    "oos_end": str(oos_slice[-1].get("date") or oos_slice[-1].get("asof_date")),
+                    "oos_end": oos_end_date,
+                    "oos_dates": oos_dates,
                     "train_rows": purged_is,
                     "test_rows": oos_slice,
                     "purged_count": purged_count,
-                    "embargo_bars_after_oos": embargo_count,
+                    "embargo_bars_after_oos": len(this_fold_embargo_dates),
+                    "embargo_window_dates": this_fold_embargo_dates,
+                    "embargo_removed_count": embargo_removed_count,
+                    "embargo_removed_dates": sorted(embargo_removed_dates),
                     "overlap_free": overlap_free,
+                    "embargo_free": embargo_free,
                 }
             )
+
+            prior_embargoed_dates.update(this_fold_embargo_dates)
             start += self.oos_window
             fold_idx += 1
         return folds
 
 
 class WalkForwardRunner:
-    """Executes PIT-enforced fold-scoped fit/predict walk-forward + benchmarks + HAC/DSR/PBO/bootstrap."""
+    """Executes PIT-enforced, panel-safe, fold-retrained walk-forward + benchmarks + HAC/DSR/PBO/FDR/bootstrap."""
 
     def __init__(self, splitter: Optional[PurgedEmbargoSplitter] = None) -> None:
         self.splitter = splitter or PurgedEmbargoSplitter()
@@ -197,64 +267,161 @@ class WalkForwardRunner:
         self,
         rows: Sequence[Dict[str, Any]],
         *,
-        strategy_factory: Callable[[], FoldStrategy],
+        strategy_factory: Optional[Callable[[], FoldStrategy]] = None,
         universe_status: str = "LIMITED_DATA",
         spy_returns: Optional[Sequence[Dict[str, Any]]] = None,
         universe_bars_by_date: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         n_trials: int = 1,
+        trial_p_values: Optional[Sequence[float]] = None,
+        observed_trial_index: int = 0,
         bootstrap_n: int = 10000,
         bootstrap_block: int = 20,
         seed: int = 42,
         strategy_matrix: Optional[Sequence[Sequence[float]]] = None,
         enforce_pit: bool = True,
+        require_decision_time_on_predict: bool = True,
+        precomputed_mode: bool = False,
+        strict_pit_raise: bool = True,
     ) -> Dict[str, Any]:
-        # Chronological strict check (no duplicate dates & monotonic ordering after sort)
-        raw_dates = [str(r.get("date") or r.get("asof_date") or "") for r in rows]
-        chronological_strict = (
-            all(bool(d) for d in raw_dates)
-            and len(raw_dates) == len(set(raw_dates))
-        )
-        ordered = sorted(rows, key=lambda x: str(x.get("date") or x.get("asof_date") or ""))
+        if not enforce_pit:
+            raise PITViolationError("PIT_ENFORCEMENT_CANNOT_BE_DISABLED")
+        if not precomputed_mode and strategy_factory is None:
+            raise ValueError("strategy_factory is required unless precomputed_mode=True")
+
+        # Chronological strict check: valid non-empty dates & zero duplicate (date, entity) keys
+        seen_keys: Set[Tuple[str, str]] = set()
+        chronological_strict = True
+        entity_ids: Set[str] = set()
+        for r in rows:
+            d_str = _row_date(r)
+            ent = _row_entity_key(r)
+            entity_ids.add(ent)
+            if not d_str:
+                chronological_strict = False
+                break
+            k = (d_str, ent)
+            if k in seen_keys:
+                chronological_strict = False
+                break
+            seen_keys.add(k)
+
+        ordered = sorted(rows, key=lambda x: (_row_date(x), _row_entity_key(x)))
         folds = self.splitter.split(ordered)
 
         pit_all_passed = True
+        pit_violations: List[str] = []
         all_purged_clean = True
+        all_embargo_clean = True
+        total_embargo_removed = 0
+
+        seen_instances: List[FoldStrategy] = []
+        fold_fingerprints: List[str] = []
+        all_fresh_instances = True
+        all_fingerprints_valid = True
+        all_train_hashes_distinct = True
+        seen_train_hashes: Set[str] = set()
+
         fold_summaries: List[Dict[str, Any]] = []
         oos_concat: List[float] = []
-        oos_dates: List[str] = []
+        oos_dates_agg: List[str] = []
 
         for f in folds:
             train_rows = f["train_rows"]
             test_rows = f["test_rows"]
             if not train_rows:
-                raise ValueError(f"Fold {f['fold']} has empty train_rows after purging")
+                raise ValueError(f"Fold {f['fold']} has empty train_rows after purging/embargo")
             if not f["overlap_free"]:
                 all_purged_clean = False
+            if not f["embargo_free"]:
+                all_embargo_clean = False
+            total_embargo_removed += int(f["embargo_removed_count"])
 
             oos_start_str = str(f["oos_start"])
             oos_cut_dt = datetime.fromisoformat(f"{oos_start_str}T00:00:00+00:00")
 
-            if enforce_pit:
-                verify_slice_pit(train_rows, cutoff_decision_time=oos_cut_dt, stage="FIT")
-                verify_slice_pit(test_rows, cutoff_decision_time=None, stage="PREDICT")
-            else:
+            # Strict PIT check on both FIT and PREDICT slices (mandatory decision_time on PREDICT)
+            try:
+                verify_slice_pit(
+                    train_rows,
+                    cutoff_decision_time=oos_cut_dt,
+                    stage="FIT",
+                )
+            except PITViolationError as exc:
                 pit_all_passed = False
+                pit_violations.append(f"fold_{f['fold']}_FIT:{exc}")
+                if strict_pit_raise:
+                    raise
 
-            # Guard against strategy trying to see OOS dates inside fit()
-            strategy = strategy_factory()
-            is_cutoff_date = str(f["is_end"])
-            strategy.fit(train_rows, is_cutoff_date=is_cutoff_date)
-            for tr in train_rows:
-                if str(tr.get("date") or tr.get("asof_date")) >= oos_start_str:
-                    raise LookaheadError(f"Fold {f['fold']} fit() received OOS date >= {oos_start_str}")
+            try:
+                verify_slice_pit(
+                    test_rows,
+                    cutoff_decision_time=None,
+                    stage="PREDICT",
+                    require_decision_time=require_decision_time_on_predict,
+                )
+            except PITViolationError as exc:
+                pit_all_passed = False
+                pit_violations.append(f"fold_{f['fold']}_PREDICT:{exc}")
+                if strict_pit_raise:
+                    raise
 
-            preds = strategy.predict(test_rows)
-            if len(preds) != len(test_rows):
-                raise ValueError(f"Fold {f['fold']} predict() returned {len(preds)} rows for {len(test_rows)} inputs")
+            train_slice_sha = _sha256_canonical(
+                [(_row_date(r), _row_entity_key(r), r.get("revision_no", 1)) for r in train_rows]
+            )
+            if train_slice_sha in seen_train_hashes:
+                all_train_hashes_distinct = False
+            seen_train_hashes.add(train_slice_sha)
 
-            fold_rets = [float(p["net_return"]) for p in preds]
+            if precomputed_mode:
+                # Legacy replay mode (no FoldStrategy fit/predict) — aggregate equal-weighted per date for panels
+                date_buckets: Dict[str, List[float]] = defaultdict(list)
+                for r in test_rows:
+                    ret_val = float(r["strategy_return"] if "strategy_return" in r else r["raw_return"])
+                    date_buckets[_row_date(r)].append(ret_val)
+                fold_oos_dates = sorted(date_buckets.keys())
+                fold_rets = [sum(date_buckets[d]) / len(date_buckets[d]) for d in fold_oos_dates]
+                fp_str = "PRECOMPUTED_REPLAY_NO_RETRAIN"
+                inst_fresh = False
+                fp_valid = False
+                inst_hash = None
+            else:
+                assert strategy_factory is not None
+                strategy = strategy_factory()
+                inst_fresh = all(strategy is not prev for prev in seen_instances)
+                if not inst_fresh:
+                    all_fresh_instances = False
+                seen_instances.append(strategy)
+                inst_hash = hashlib.sha256(f"fold:{f['fold']}:idx:{len(seen_instances)}:{id(strategy)}".encode("utf-8")).hexdigest()[:16]
+
+                is_cutoff_date = str(f["is_end"])
+                strategy.fit(train_rows, is_cutoff_date=is_cutoff_date)
+                for tr in train_rows:
+                    if _row_date(tr) >= oos_start_str:
+                        raise LookaheadError(f"Fold {f['fold']} fit() received OOS date >= {oos_start_str}")
+
+                raw_fp = strategy.get_artifact_fingerprint()
+                fp_str = str(raw_fp).strip() if raw_fp is not None else ""
+                fp_valid = bool(fp_str) and fp_str.upper() not in ("UNFITTED", "STATIC", "NONE")
+                if not fp_valid:
+                    all_fingerprints_valid = False
+                fold_fingerprints.append(fp_str)
+
+                preds = strategy.predict(test_rows)
+                if len(preds) != len(test_rows):
+                    raise ValueError(
+                        f"Fold {f['fold']} predict() returned {len(preds)} rows for {len(test_rows)} inputs"
+                    )
+
+                # Aggregate panel predictions by date (equal-weighted) for portfolio-level daily return series
+                date_buckets = defaultdict(list)
+                for r, p in zip(test_rows, preds):
+                    p_date = str(p.get("date") or _row_date(r))
+                    date_buckets[p_date].append(float(p["net_return"]))
+                fold_oos_dates = sorted(date_buckets.keys())
+                fold_rets = [sum(date_buckets[d]) / len(date_buckets[d]) for d in fold_oos_dates]
+
             oos_concat.extend(fold_rets)
-            oos_dates.extend(str(r.get("date") or r.get("asof_date")) for r in test_rows)
+            oos_dates_agg.extend(fold_oos_dates)
 
             fold_summaries.append(
                 {
@@ -265,13 +432,54 @@ class WalkForwardRunner:
                     "oos_end": f["oos_end"],
                     "train_count": len(train_rows),
                     "oos_count": len(test_rows),
+                    "oos_unique_dates": len(fold_oos_dates),
                     "purged_count": f["purged_count"],
                     "embargo_bars_after_oos": f["embargo_bars_after_oos"],
+                    "embargo_removed_count": f["embargo_removed_count"],
+                    "embargo_removed_dates": f["embargo_removed_dates"],
                     "overlap_free": f["overlap_free"],
-                    "train_state_sha256": strategy.get_artifact_fingerprint(),
+                    "embargo_free": f["embargo_free"],
+                    "strategy_instance_fresh": inst_fresh,
+                    "strategy_instance_hash": inst_hash,
+                    "train_slice_sha256": train_slice_sha,
+                    "train_state_sha256": fp_str,
+                    "fingerprint_valid": fp_valid,
                     "oos_sharpe": round(_annualized_sharpe(fold_rets), 4),
                     "oos_max_dd": round(_max_drawdown(fold_rets), 4),
                 }
+            )
+
+        # Evidence-based retraining verification (never hardcoded True)
+        if precomputed_mode:
+            retrained_verified = False
+        else:
+            distinct_fp_ok = (len(folds) == 1) or (len(set(fold_fingerprints)) > 1)
+            retrained_verified = (
+                all_fresh_instances
+                and all_fingerprints_valid
+                and all_train_hashes_distinct
+                and distinct_fp_ok
+            )
+
+        # Honest purge+embargo verification: requires both pre-OOS purging AND real post-OOS embargo enforcement
+        if precomputed_mode:
+            # Precomputed returns cannot prove underlying strategy labels had no overlap unless supplied per row
+            has_label_bounds = all(
+                (r.get("label_end_date") or r.get("label_end_time")) is not None for r in ordered
+            )
+            purged_and_embargoed_ok = (
+                has_label_bounds
+                and all_purged_clean
+                and all_embargo_clean
+                and self.splitter.label_horizon_bars > 0
+                and self.splitter.embargo_bars > 0
+            )
+        else:
+            purged_and_embargoed_ok = (
+                all_purged_clean
+                and all_embargo_clean
+                and self.splitter.label_horizon_bars > 0
+                and self.splitter.embargo_bars > 0
             )
 
         agg_sharpe = _annualized_sharpe(oos_concat)
@@ -285,22 +493,25 @@ class WalkForwardRunner:
         stats = evaluate_statistical_suite(
             oos_concat,
             n_trials=n_trials,
+            trial_p_values=trial_p_values,
+            observed_trial_index=observed_trial_index,
             block_length=bootstrap_block,
             n_boot=bootstrap_n,
             seed=seed,
             strategy_matrix=strategy_matrix,
             purge_bars=self.splitter.label_horizon_bars,
+            embargo_bars=self.splitter.embargo_bars,
         )
 
         benchmarks: Optional[Dict[str, Any]] = None
         if spy_returns is not None or universe_bars_by_date is not None:
             spy_res = (
-                evaluate_spy_benchmark(spy_returns, oos_dates=oos_dates)
+                evaluate_spy_benchmark(spy_returns, oos_dates=oos_dates_agg)
                 if spy_returns is not None
                 else {"status": "BENCHMARK_LIMITED_DATA", "net_cumulative_return": None}
             )
             eqw_res = (
-                evaluate_equal_weight_benchmark(universe_bars_by_date, oos_dates=oos_dates)
+                evaluate_equal_weight_benchmark(universe_bars_by_date, oos_dates=oos_dates_agg)
                 if universe_bars_by_date is not None
                 else {"status": "BENCHMARK_LIMITED_DATA", "net_cumulative_return": None}
             )
@@ -313,8 +524,8 @@ class WalkForwardRunner:
         audit = compute_lookahead_audit(
             pit_check_passed=pit_all_passed,
             chronological_strict=chronological_strict,
-            purged_and_embargoed=all_purged_clean and self.splitter.label_horizon_bars > 0,
-            retrained_per_fold=True,
+            purged_and_embargoed=purged_and_embargoed_ok,
+            retrained_per_fold=retrained_verified,
             survivorship_verified=(universe_status.upper() == "SURVIVORSHIP_FREE"),
         )
         spec_compliant = (
@@ -324,6 +535,9 @@ class WalkForwardRunner:
         out: Dict[str, Any] = {
             "is_window": self.splitter.is_window,
             "oos_window": self.splitter.oos_window,
+            "embargo_bars": self.splitter.embargo_bars,
+            "total_embargo_rows_removed": total_embargo_removed,
+            "panel_entity_count": len(entity_ids),
             "spec_compliant_189_63": spec_compliant,
             "min_oos_folds_met": len(fold_summaries) >= SPEC_MIN_OOS_FOLDS,
             "universe_status": universe_status.upper(),
@@ -335,9 +549,16 @@ class WalkForwardRunner:
             "statistics": stats,
             "benchmarks": benchmarks,
             "folds": fold_summaries,
+            "pit_violations": pit_violations,
+            "retrained_per_fold": retrained_verified,
+            "retrain_evidence": {
+                "all_fresh_instances": all_fresh_instances,
+                "all_fingerprints_valid": all_fingerprints_valid,
+                "all_train_hashes_distinct": all_train_hashes_distinct,
+                "unique_fingerprint_count": len(set(fold_fingerprints)),
+            },
             **audit,
             "live_execution_allowed": False,
         }
-        canonical = json.dumps(out, sort_keys=True, ensure_ascii=False, default=str)
-        out["validation_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        out["validation_sha256"] = _sha256_canonical(out)
         return out

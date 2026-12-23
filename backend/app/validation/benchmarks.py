@@ -1,8 +1,12 @@
-"""ARFEZ AI v7.1 — P1-6 SPY Total Return & Equal-Weight Universe Benchmarks (Section 81.4)."""
+"""ARFEZ AI v7.1 — P1-6 SPY Total Return & Equal-Weight Universe Benchmarks (Section 81.4).
+
+No silent 0% return assumptions for missing/delisted holdings; SPY entry/exit costs
+apply to the actual first and last aligned trading dates even when edge dates are missing.
+"""
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 
 def _annualized_sharpe(returns: Sequence[float], periods_per_year: float = 252.0) -> float:
@@ -64,23 +68,58 @@ def evaluate_spy_benchmark(
     oos_dates: Sequence[str],
     cost_rate_per_rebalance: float = 0.0005,
 ) -> Dict[str, Any]:
-    """Evaluate SPY Total Return net of initial entry/exit cost over exact OOS dates."""
-    by_date = {str(r["date"]): float(r["total_return"]) for r in spy_daily_total_returns if r.get("total_return") is not None}
-    aligned: List[float] = []
-    missing = 0
-    for idx, d in enumerate(oos_dates):
-        if d not in by_date:
-            missing += 1
+    """Evaluate SPY Total Return net of entry/exit cost on the actual first & last aligned dates."""
+    by_date = {
+        str(r["date"]): float(r["total_return"])
+        for r in spy_daily_total_returns
+        if r.get("total_return") is not None
+    }
+    aligned_dates: List[str] = []
+    aligned_raw: List[float] = []
+    missing_dates: List[str] = []
+
+    for d in oos_dates:
+        d_str = str(d)
+        if d_str not in by_date:
+            missing_dates.append(d_str)
             continue
-        r = by_date[d]
-        if idx == 0 or idx == len(oos_dates) - 1:
-            r -= float(cost_rate_per_rebalance)
-        aligned.append(r)
-    if not aligned:
-        return {"status": "BENCHMARK_LIMITED_DATA", "missing_dates": missing, "net_cumulative_return": None}
-    status = "BENCHMARK_LIMITED_DATA" if missing > 0 else "OK"
+        aligned_dates.append(d_str)
+        aligned_raw.append(by_date[d_str])
+
+    if not aligned_raw:
+        return {
+            "status": "BENCHMARK_LIMITED_DATA",
+            "missing_dates": len(missing_dates),
+            "missing_edge_dates": [d for d in (oos_dates[0], oos_dates[-1]) if d not in by_date] if oos_dates else [],
+            "entry_cost_applied": False,
+            "exit_cost_applied": False,
+            "net_cumulative_return": None,
+            "sharpe_annualized": None,
+            "sortino_annualized": None,
+            "max_drawdown": None,
+        }
+
+    # Always apply entry & exit costs to the actual first and last aligned bars (never skipped on missing edges).
+    cost = float(cost_rate_per_rebalance)
+    aligned = list(aligned_raw)
+    aligned[0] -= cost
+    aligned[-1] -= cost
+    missing_edge_dates: List[str] = []
+    if oos_dates:
+        first_oos, last_oos = str(oos_dates[0]), str(oos_dates[-1])
+        if first_oos not in by_date:
+            missing_edge_dates.append(first_oos)
+        if last_oos != first_oos and last_oos not in by_date:
+            missing_edge_dates.append(last_oos)
+
+    status = "BENCHMARK_LIMITED_DATA" if missing_dates else "OK"
     out = _metrics_for_series(aligned, status=status)
-    out["missing_dates"] = missing
+    out["missing_dates"] = len(missing_dates)
+    out["missing_edge_dates"] = missing_edge_dates
+    out["entry_cost_applied"] = True
+    out["exit_cost_applied"] = True
+    out["entry_cost_applied_date"] = aligned_dates[0]
+    out["exit_cost_applied_date"] = aligned_dates[-1]
     return out
 
 
@@ -92,21 +131,47 @@ def evaluate_equal_weight_benchmark(
 ) -> Dict[str, Any]:
     """Monthly-rebalanced equal-weight active-universe net benchmark (Section 81.4).
 
-    Expects each item in bars_by_date[d] to have {"symbol": ..., "total_return": float}.
-    Delisted stocks remain in the month with their final recorded return and roll out next rebalance.
+    Honesty guarantee:
+      - If a held symbol provides an explicit settlement/delisting return (e.g. total_return=-1.0
+        for bankruptcy, or `is_delisted: True` / `settled: True` with its final return), it exits cleanly
+        at the next rebalance (or immediately at weight 0.0 if total_return <= -1.0).
+      - If a held symbol disappears without an explicit final return, this function NEVER assumes
+        a silent 0.0% return; it records the unresolved missing holding and reports
+        status='DATA_INCOMPLETE_MISSING_DELISTING_RETURN' with verified metrics set to None.
     """
-    ordered_dates = sorted(oos_dates)
+    ordered_dates = sorted(str(d) for d in oos_dates)
     if not ordered_dates:
-        return {"status": "BENCHMARK_LIMITED_DATA", "net_cumulative_return": None}
+        return {
+            "status": "BENCHMARK_LIMITED_DATA",
+            "net_cumulative_return": None,
+            "sharpe_annualized": None,
+            "sortino_annualized": None,
+            "max_drawdown": None,
+            "unresolved_missing_symbols": [],
+            "delisting_returns_verified": False,
+        }
 
     active_weights: Dict[str, float] = {}
+    settled_delisted: Set[str] = set()
     prev_month: Optional[str] = None
     daily_returns: List[float] = []
     missing_days = 0
+    unresolved_missing: List[Dict[str, Any]] = []
 
     for d in ordered_dates:
         month_key = d[:7]
-        day_rows = {str(r["symbol"]): float(r["total_return"]) for r in bars_by_date.get(d, []) if r.get("total_return") is not None}
+        raw_day = bars_by_date.get(d, [])
+        day_rows: Dict[str, float] = {}
+        day_settled: Set[str] = set()
+        for r in raw_day:
+            if r.get("total_return") is None:
+                continue
+            sym = str(r["symbol"])
+            tr = float(r["total_return"])
+            day_rows[sym] = tr
+            if bool(r.get("is_delisted")) or bool(r.get("settled")) or tr <= -1.0:
+                day_settled.add(sym)
+
         if not day_rows:
             missing_days += 1
             continue
@@ -119,22 +184,68 @@ def evaluate_equal_weight_benchmark(
             turnover = 0.5 * sum(abs(new_weights.get(s, 0.0) - active_weights.get(s, 0.0)) for s in all_syms)
             rebalance_cost = turnover * (2.0 * float(cost_rate_per_side)) if active_weights else float(cost_rate_per_side)
             active_weights = new_weights
+            settled_delisted.clear()
             prev_month = month_key
+        else:
+            # Check every currently held, non-settled symbol for missing/unknown delisting return
+            for sym, w in list(active_weights.items()):
+                if w > 0.0 and sym not in settled_delisted and sym not in day_rows:
+                    unresolved_missing.append(
+                        {"date": d, "symbol": sym, "held_weight": round(w, 6), "reason": "MISSING_BAR_OR_DELISTING_RETURN"}
+                    )
 
-        port_r = sum(w * day_rows.get(sym, 0.0) for sym, w in active_weights.items()) - rebalance_cost
+        port_r = sum(
+            w * day_rows[sym] for sym, w in active_weights.items() if sym in day_rows
+        ) - rebalance_cost
         daily_returns.append(port_r)
 
-        # Drift weights by realized returns (delisted symbol without next-day quote stays at 0.0 until rebalance)
-        gross_end = {sym: w * (1.0 + day_rows.get(sym, 0.0)) for sym, w in active_weights.items()}
+        # Drift weights only for symbols with known returns; mark explicitly settled symbols exited
+        settled_delisted.update(day_settled)
+        gross_end: Dict[str, float] = {}
+        for sym, w in active_weights.items():
+            if sym in day_rows:
+                val = w * (1.0 + day_rows[sym])
+                if val > 0.0 and sym not in settled_delisted:
+                    gross_end[sym] = val
+            elif sym not in settled_delisted:
+                gross_end[sym] = w
         total_eq = sum(gross_end.values())
-        if total_eq > 0:
+        if total_eq > 0.0:
             active_weights = {sym: v / total_eq for sym, v in gross_end.items()}
+        else:
+            active_weights = {}
+
+    if unresolved_missing:
+        return {
+            "status": "DATA_INCOMPLETE_MISSING_DELISTING_RETURN",
+            "observation_count": len(daily_returns),
+            "net_cumulative_return": None,
+            "sharpe_annualized": None,
+            "sortino_annualized": None,
+            "max_drawdown": None,
+            "missing_dates": missing_days,
+            "unresolved_missing_symbols": unresolved_missing,
+            "delisting_returns_verified": False,
+            "rebalance_frequency": "MONTHLY_FIRST_TRADING_DAY",
+        }
 
     if not daily_returns:
-        return {"status": "BENCHMARK_LIMITED_DATA", "missing_dates": missing_days, "net_cumulative_return": None}
+        return {
+            "status": "BENCHMARK_LIMITED_DATA",
+            "missing_dates": missing_days,
+            "unresolved_missing_symbols": [],
+            "delisting_returns_verified": False,
+            "net_cumulative_return": None,
+            "sharpe_annualized": None,
+            "sortino_annualized": None,
+            "max_drawdown": None,
+        }
+
     status = "BENCHMARK_LIMITED_DATA" if missing_days > 0 else "OK"
     out = _metrics_for_series(daily_returns, status=status)
     out["missing_dates"] = missing_days
+    out["unresolved_missing_symbols"] = []
+    out["delisting_returns_verified"] = True
     out["rebalance_frequency"] = "MONTHLY_FIRST_TRADING_DAY"
     return out
 

@@ -1,7 +1,6 @@
-"""ARFEZ AI v7.1 — P1 Verification Suite (189/63 Walk-Forward, Purge/Embargo, FoldStrategy, Cost/Gap, Benchmarks, HAC/DSR/PBO/Bootstrap & Dynamic lookahead_free)."""
+"""ARFEZ AI v7.1 — P1 Verification Suite (189/63 Walk-Forward, Real Embargo, Panel Support, Verified Retraining, Bidirectional CSCV, Real-Vector FDR, Strict PREDICT decision_time, Cost/Gap & Honest Benchmarks)."""
 from __future__ import annotations
 
-import math
 import random
 import sys
 import unittest
@@ -28,6 +27,7 @@ from backend.app.validation.statistics import (
     compute_fdr_bh,
     compute_moving_block_bootstrap,
     compute_newey_west_hac,
+    evaluate_statistical_suite,
 )
 from backend.app.validation.strategy_protocol import FoldStrategy
 from backend.app.validation.walk_forward import (
@@ -37,7 +37,14 @@ from backend.app.validation.walk_forward import (
 )
 
 
-def _make_pit_series(n: int = 500, *, base_ret: float = 0.001, seed: int = 7) -> List[Dict[str, Any]]:
+def _make_pit_series(
+    n: int = 500,
+    *,
+    base_ret: float = 0.001,
+    seed: int = 7,
+    symbol: str | None = None,
+    include_decision_time: bool = True,
+) -> List[Dict[str, Any]]:
     rng = random.Random(seed)
     start = date(2024, 1, 2)
     rows: List[Dict[str, Any]] = []
@@ -46,19 +53,23 @@ def _make_pit_series(n: int = 500, *, base_ret: float = 0.001, seed: int = 7) ->
         d_str = d.isoformat()
         lbl_end = (d + timedelta(days=5)).isoformat()
         r = base_ret + rng.gauss(0.0, 0.008)
-        rows.append(
-            {
-                "date": d_str,
-                "asof_date": d_str,
-                "published_at": f"{d_str}T21:00:00Z",
-                "available_at": f"{d_str}T21:05:00Z",
-                "retrieved_at": f"{d_str}T21:10:00Z",
-                "revision_no": 1,
-                "label_end_date": lbl_end,
-                "label_end_time": f"{lbl_end}T21:00:00Z",
-                "raw_return": r,
-            }
-        )
+        row: Dict[str, Any] = {
+            "date": d_str,
+            "asof_date": d_str,
+            "published_at": f"{d_str}T21:00:00Z",
+            "available_at": f"{d_str}T21:05:00Z",
+            "retrieved_at": f"{d_str}T21:10:00Z",
+            "revision_no": 1,
+            "label_end_date": lbl_end,
+            "label_end_time": f"{lbl_end}T21:00:00Z",
+            "raw_return": r,
+        }
+        if include_decision_time:
+            row["decision_time"] = f"{d_str}T21:15:00Z"
+        if symbol is not None:
+            row["symbol"] = symbol
+            row["security_id"] = f"SEC_{symbol}"
+        rows.append(row)
     return rows
 
 
@@ -66,9 +77,11 @@ class _MeanSignFoldStrategy(FoldStrategy):
     def __init__(self) -> None:
         self.sign = 1.0
         self.fit_dates: List[str] = []
+        self.cutoff = ""
 
     def fit(self, train_rows: Sequence[Dict[str, Any]], *, is_cutoff_date: str) -> None:
         self.fit_dates = [str(r["date"]) for r in train_rows]
+        self.cutoff = is_cutoff_date
         if any(d > is_cutoff_date for d in self.fit_dates):
             raise AssertionError("OOS leakage in fit()")
         avg = sum(float(r["raw_return"]) for r in train_rows) / len(train_rows)
@@ -78,21 +91,42 @@ class _MeanSignFoldStrategy(FoldStrategy):
         return [{"date": r["date"], "net_return": self.sign * float(r["raw_return"])} for r in test_rows]
 
     def get_artifact_fingerprint(self) -> str:
-        return f"sign:{self.sign}:n:{len(self.fit_dates)}"
+        return f"sign:{self.sign}:n:{len(self.fit_dates)}:cut:{self.cutoff}"
+
+
+class _StaticFingerprintStrategy(FoldStrategy):
+    def fit(self, train_rows: Sequence[Dict[str, Any]], *, is_cutoff_date: str) -> None:
+        pass
+
+    def predict(self, test_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [{"date": r["date"], "net_return": float(r["raw_return"])} for r in test_rows]
+
+    def get_artifact_fingerprint(self) -> str:
+        return "CONSTANT_MODEL_WEIGHTS_V1"
 
 
 class TestP1WalkForwardAndPit(unittest.TestCase):
     def test_189_63_walk_forward_purge_embargo_and_dynamic_lookahead_free(self) -> None:
         rows = _make_pit_series(500, base_ret=0.0015)
-        splitter = PurgedEmbargoSplitter(is_window=189, oos_window=63, label_horizon_bars=5)
+        splitter = PurgedEmbargoSplitter(is_window=189, oos_window=63, label_horizon_bars=5, embargo_bars=10)
         folds = splitter.split(rows)
         self.assertEqual(len(folds), 4)
+
+        seen_embargo: set[str] = set()
         for f in folds:
             self.assertGreater(f["purged_count"], 0)
             self.assertTrue(f["overlap_free"])
+            self.assertTrue(f["embargo_free"])
             oos_start = f["oos_start"]
             for tr in f["train_rows"]:
                 self.assertLess(tr["label_end_date"], oos_start)
+                self.assertNotIn(tr["date"], seen_embargo)
+            seen_embargo.update(f["embargo_window_dates"])
+
+        # Real post-OOS embargo physically removes prior OOS-adjacent rows in later folds
+        self.assertEqual(folds[0]["embargo_removed_count"], 0)
+        self.assertEqual(folds[2]["embargo_removed_count"], 10)
+        self.assertEqual(folds[3]["embargo_removed_count"], 20)
 
         runner = WalkForwardRunner(splitter=splitter)
         res_sf = runner.run(
@@ -103,6 +137,8 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
         )
         self.assertTrue(res_sf["spec_compliant_189_63"])
         self.assertTrue(res_sf["min_oos_folds_met"])
+        self.assertTrue(res_sf["retrained_per_fold"])
+        self.assertGreaterEqual(res_sf["total_embargo_rows_removed"], 30)
         self.assertTrue(res_sf["lookahead_free"])
         self.assertEqual(res_sf["lookahead_failure_reasons"], [])
         self.assertIsNotNone(res_sf["lo_compatibility"]["n_eff"])
@@ -118,17 +154,80 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
         self.assertTrue(res_lim["lookahead_free_with_limited_universe"])
         self.assertIn("survivorship_verified", res_lim["lookahead_failure_reasons"])
 
+    def test_walk_forward_multi_asset_panel_and_strict_predict_decision_time(self) -> None:
+        panel = _make_pit_series(400, symbol="AAPL", seed=11) + _make_pit_series(400, symbol="MSFT", seed=22)
+        splitter = PurgedEmbargoSplitter(is_window=189, oos_window=63, label_horizon_bars=5, embargo_bars=10)
+        runner = WalkForwardRunner(splitter=splitter)
+        res = runner.run(
+            panel,
+            strategy_factory=_MeanSignFoldStrategy,
+            universe_status="LIMITED_DATA",
+            bootstrap_n=100,
+        )
+        self.assertEqual(res["panel_entity_count"], 2)
+        self.assertTrue(res["checks"]["chronological_strict"])
+        self.assertTrue(res["checks"]["pit_check_passed"])
+        self.assertTrue(res["retrained_per_fold"])
+        # Each OOS date contains both AAPL and MSFT (aggregated equally per day -> 63 unique OOS dates/fold)
+        self.assertEqual(res["folds"][0]["oos_count"], 126)
+        self.assertEqual(res["folds"][0]["oos_unique_dates"], 63)
+
+        # PREDICT without decision_time MUST fail closed
+        no_dt = _make_pit_series(300, include_decision_time=False)
+        with self.assertRaises(PITViolationError) as ctx:
+            runner.run(no_dt, strategy_factory=_MeanSignFoldStrategy, bootstrap_n=100)
+        self.assertIn("decision_time", str(ctx.exception))
+
+        # Disabling PIT enforcement is forbidden
+        with self.assertRaises(PITViolationError):
+            runner.run(panel, strategy_factory=_MeanSignFoldStrategy, enforce_pit=False, bootstrap_n=100)
+
+    def test_retrained_per_fold_catches_singleton_and_static_fingerprint(self) -> None:
+        rows = _make_pit_series(350, base_ret=0.001)
+        splitter = PurgedEmbargoSplitter(is_window=189, oos_window=63, label_horizon_bars=5, embargo_bars=10)
+        runner = WalkForwardRunner(splitter=splitter)
+
+        singleton = _MeanSignFoldStrategy()
+        res_single = runner.run(
+            rows,
+            strategy_factory=lambda: singleton,
+            universe_status="SURVIVORSHIP_FREE",
+            bootstrap_n=100,
+        )
+        self.assertFalse(res_single["retrained_per_fold"])
+        self.assertFalse(res_single["retrain_evidence"]["all_fresh_instances"])
+        self.assertFalse(res_single["lookahead_free"])
+        self.assertIn("retrained_per_fold", res_single["lookahead_failure_reasons"])
+
+        res_static = runner.run(
+            rows,
+            strategy_factory=_StaticFingerprintStrategy,
+            universe_status="SURVIVORSHIP_FREE",
+            bootstrap_n=100,
+        )
+        self.assertFalse(res_static["retrained_per_fold"])
+        self.assertEqual(res_static["retrain_evidence"]["unique_fingerprint_count"], 1)
+        self.assertFalse(res_static["lookahead_free"])
+        self.assertIn("retrained_per_fold", res_static["lookahead_failure_reasons"])
+
     def test_pit_enforcer_and_canary_leakage_probe(self) -> None:
         rows = _make_pit_series(10)
         ok = verify_slice_pit(rows, stage="FIT")
         self.assertTrue(ok["pit_check_passed"])
-        probe = run_canary_leakage_probe(rows, lambda r: verify_slice_pit(r, stage="PREDICT"))
+        ok_pred = verify_slice_pit(rows, stage="PREDICT", require_decision_time=True)
+        self.assertTrue(ok_pred["pit_check_passed"])
+        probe = run_canary_leakage_probe(rows, lambda r: verify_slice_pit(r, stage="PREDICT", require_decision_time=True))
         self.assertTrue(probe["canary_detected"])
 
         # Single missing available_at fails closed
         bad = [dict(rows[0], available_at=None)]
         with self.assertRaises(PITViolationError):
             verify_slice_pit(bad, stage="FIT")
+
+        # Missing decision_time when required fails closed
+        bad_dt = [dict(rows[0], decision_time=None)]
+        with self.assertRaises(PITViolationError):
+            verify_slice_pit(bad_dt, stage="PREDICT", require_decision_time=True)
 
     def test_lookahead_audit_requires_all_five_checks(self) -> None:
         for missing_key in (
@@ -154,18 +253,15 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
 class TestP1CostsBenchmarksAndStatistics(unittest.TestCase):
     def test_ver09_round_trip_cost_and_gap_through_fill(self) -> None:
         sim = CostSimulator(slippage_bp=0.0005, commission_usd_per_share=0.005)
-        # $100 price, spread 0.0004 ($0.04 -> half=$0.02), slippage=$0.05, comm=$0.005 => c_norm=$0.075, c_rt=$0.150
         cost = sim.compute_round_trip_cost(ref_price=100.0, spread_pct=0.0004, commission_usd_per_share=0.005)
         self.assertAlmostEqual(cost["c_norm_usd"], 0.075, places=6)
         self.assertAlmostEqual(cost["c_round_trip_usd"], 0.150, places=6)
         self.assertTrue(cost["net_performance_verified"])
 
-        # Missing spread stays honestly unverified
         miss = sim.compute_round_trip_cost(ref_price=100.0, spread_pct=None)
         self.assertEqual(miss["spread_status"], "SPREAD_DATA_MISSING")
         self.assertFalse(miss["net_performance_verified"])
 
-        # Overnight gap below stop fills below Open (never at Stop)
         gap_fill = sim.simulate_exit_bar(
             bar_open=90.0, bar_high=92.0, bar_low=89.0, bar_close=91.0,
             stop_active=95.0, target_price=105.0, spread_pct=0.0004, stress_mult=3.0,
@@ -173,14 +269,13 @@ class TestP1CostsBenchmarksAndStatistics(unittest.TestCase):
         self.assertEqual(gap_fill.reason, "STOP_GAP_THROUGH")
         self.assertLess(gap_fill.fill_price, 90.0)
 
-        # Intrabar both stop & target hit -> conservative stop wins
         both = sim.simulate_exit_bar(
             bar_open=100.0, bar_high=110.0, bar_low=94.0, bar_close=108.0,
             stop_active=95.0, target_price=105.0, spread_pct=0.0004,
         )
         self.assertEqual(both.reason, "STOP_INTRABAR_CONSERVATIVE")
 
-    def test_spy_and_equal_weight_benchmarks(self) -> None:
+    def test_spy_and_equal_weight_benchmarks_and_edge_delisting_fixes(self) -> None:
         oos_dates = ["2026-01-02", "2026-01-05", "2026-02-02", "2026-02-03"]
         spy_rows = [
             {"date": "2026-01-02", "total_return": 0.004},
@@ -201,8 +296,49 @@ class TestP1CostsBenchmarksAndStatistics(unittest.TestCase):
         comp_lose = compare_strategy_to_benchmarks([-0.01, -0.01, -0.01, -0.01], spy_result=spy_res, equal_weight_result=eqw_res)
         self.assertFalse(comp_lose["beats_both_benchmarks"])
 
-    def test_ar1_newey_west_hac_reduces_neff_and_dsr_pbo_bootstrap_deterministic(self) -> None:
-        # Construct positively autocorrelated AR(1) series (rho=0.6)
+        # Missing SPY edge dates MUST still deduct entry & exit costs on actual aligned edges
+        spy_missing = evaluate_spy_benchmark(
+            [{"date": "2026-01-05", "total_return": 0.01}, {"date": "2026-01-06", "total_return": 0.01}],
+            oos_dates=["2026-01-02", "2026-01-05", "2026-01-06", "2026-01-07"],
+            cost_rate_per_rebalance=0.001,
+        )
+        self.assertEqual(spy_missing["status"], "BENCHMARK_LIMITED_DATA")
+        self.assertTrue(spy_missing["entry_cost_applied"])
+        self.assertTrue(spy_missing["exit_cost_applied"])
+        self.assertEqual(spy_missing["entry_cost_applied_date"], "2026-01-05")
+        self.assertEqual(spy_missing["exit_cost_applied_date"], "2026-01-06")
+        self.assertAlmostEqual(spy_missing["net_cumulative_return"], (1.009 * 1.009) - 1.0, places=6)
+
+        # Unknown silent delisting MUST NOT be treated as 0.0% return
+        silent_delist = evaluate_equal_weight_benchmark(
+            {
+                "2026-01-02": [{"symbol": "A", "total_return": 0.0}, {"symbol": "D", "total_return": 0.0}],
+                "2026-01-05": [{"symbol": "A", "total_return": 0.10}],
+            },
+            oos_dates=["2026-01-02", "2026-01-05"],
+            cost_rate_per_side=0.0,
+        )
+        self.assertEqual(silent_delist["status"], "DATA_INCOMPLETE_MISSING_DELISTING_RETURN")
+        self.assertIsNone(silent_delist["net_cumulative_return"])
+        self.assertFalse(silent_delist["delisting_returns_verified"])
+        self.assertEqual(silent_delist["unresolved_missing_symbols"][0]["symbol"], "D")
+
+        # Explicit bankruptcy settlement (-1.0) exits cleanly
+        bankrupt = evaluate_equal_weight_benchmark(
+            {
+                "2026-01-02": [{"symbol": "A", "total_return": 0.0}, {"symbol": "D", "total_return": 0.0}],
+                "2026-01-05": [{"symbol": "A", "total_return": 0.10}, {"symbol": "D", "total_return": -1.0}],
+                "2026-01-06": [{"symbol": "A", "total_return": 0.10}],
+                "2026-02-02": [{"symbol": "A", "total_return": 0.0}],
+            },
+            oos_dates=["2026-01-02", "2026-01-05", "2026-01-06", "2026-02-02"],
+            cost_rate_per_side=0.0,
+        )
+        self.assertEqual(bankrupt["status"], "OK")
+        self.assertTrue(bankrupt["delisting_returns_verified"])
+        self.assertAlmostEqual(bankrupt["net_cumulative_return"], -0.395, places=6)
+
+    def test_ar1_newey_west_hac_fdr_dsr_bidirectional_cscv_and_bootstrap(self) -> None:
         rng = random.Random(123)
         ar1: List[float] = []
         x = 0.0
@@ -223,19 +359,45 @@ class TestP1CostsBenchmarksAndStatistics(unittest.TestCase):
         self.assertGreaterEqual(fdr[0], 0.01)
         self.assertLessEqual(fdr[2], 1.0)
 
+        # evaluate_statistical_suite MUST NOT fabricate [p_raw]*n_trials
+        suite_missing = evaluate_statistical_suite(ar1, n_trials=10, n_boot=100, seed=42)
+        self.assertEqual(suite_missing["fdr_status"], "NOT_COMPUTED_MISSING_TRIAL_P_VALUES")
+        self.assertIsNone(suite_missing["fdr_adjusted_p_value"])
+        self.assertIsNone(suite_missing["passes_permutation_p_lt_005"])
+
+        # With real trial p-values vector, BH FDR adjusts correctly
+        suite_real = evaluate_statistical_suite(
+            ar1,
+            trial_p_values=[0.005, 0.03, 0.04, 0.20, 0.50],
+            observed_trial_index=0,
+            n_boot=100,
+            seed=42,
+        )
+        self.assertEqual(suite_real["fdr_status"], "COMPUTED_FROM_TRIAL_P_VALUES")
+        self.assertAlmostEqual(suite_real["fdr_adjusted_p_value"], 0.025, places=6)
+        self.assertTrue(suite_real["passes_permutation_p_lt_005"])
+
         dsr_1 = compute_deflated_sharpe_ratio(1.5, n_obs=300, n_trials=1, n_eff=hac["n_eff"])
         dsr_20 = compute_deflated_sharpe_ratio(1.5, n_obs=300, n_trials=20, n_eff=hac["n_eff"])
         self.assertGreater(dsr_20["expected_max_random_sharpe_annual"], dsr_1["expected_max_random_sharpe_annual"])
         self.assertLess(dsr_20["dsr_prob"], dsr_1["dsr_prob"])
 
-        # CSCV PBO on random noise matrix of 6 strategies x 320 bars
+        # CSCV PBO bidirectional purge & embargo verified
         rng2 = random.Random(99)
         noise_mat = [[rng2.gauss(0.0, 0.01) for _ in range(320)] for _ in range(6)]
-        pbo_res = compute_cscv_pbo(noise_mat, n_slices=8, purge_bars=5, seed=42)
+        pbo_res = compute_cscv_pbo(noise_mat, n_slices=8, purge_bars=5, embargo_bars=4, seed=42)
         self.assertEqual(pbo_res["status"], "OK")
-        self.assertGreaterEqual(pbo_res["pbo"], 0.0)
-        self.assertLessEqual(pbo_res["pbo"], 1.0)
+        self.assertTrue(pbo_res["bidirectional_purge_embargo"])
+        self.assertGreater(pbo_res["purge_applied_segments"], 0)
+        self.assertGreater(pbo_res["embargo_applied_segments"], 0)
+        self.assertEqual(pbo_res["embargo_bars"], 4)
         self.assertTrue(pbo_res["exact_cscv"])
+
+        # Short slice where purge + embargo >= slice_len fails closed
+        tiny_mat = [[0.001] * 40 for _ in range(3)]
+        pbo_short = compute_cscv_pbo(tiny_mat, n_slices=8, purge_bars=3, embargo_bars=3)
+        self.assertEqual(pbo_short["status"], "INSUFFICIENT_SLICE_LENGTH_FOR_PURGE_EMBARGO")
+        self.assertIsNone(pbo_short["pbo"])
 
 
 if __name__ == "__main__":

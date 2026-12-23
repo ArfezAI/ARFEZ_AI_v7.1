@@ -382,15 +382,24 @@ class ArfezStage1Service:
         is_w = int(payload.get("is_window", 189))
         oos_w = int(payload.get("oos_window", 63))
         horizon = int(payload.get("label_horizon_bars", 1))
+        embargo_raw = payload.get("embargo_bars")
+        embargo = int(embargo_raw) if embargo_raw is not None else None
         n_trials = int(payload.get("n_trials", 1))
+        trial_p_vals = payload.get("trial_p_values")
+        obs_trial_idx = int(payload.get("observed_trial_index", 0))
         u_status = str(payload.get("universe_status", "LIMITED_DATA"))
+        strict_pit = bool(payload.get("strict_pit", False))
         return self._require_evaluation().run_walk_forward(
             obs,
             is_window=is_w,
             oos_window=oos_w,
             label_horizon_bars=horizon,
+            embargo_bars=embargo,
             n_trials=n_trials,
+            trial_p_values=trial_p_vals,
+            observed_trial_index=obs_trial_idx,
             universe_status=u_status,
+            strict_pit=strict_pit,
         )
 
     def record_paper_signal(self, payload: Dict[str, Any]) -> Dict[str, Any]:

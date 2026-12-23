@@ -302,11 +302,12 @@ def compute_cscv_pbo(
     *,
     n_slices: int = 16,
     purge_bars: int = 0,
+    embargo_bars: Optional[int] = None,
     max_combinations: int = 252,
     seed: int = 42,
     periods_per_year: float = 252.0,
 ) -> Dict[str, Any]:
-    """Lopez de Prado Combinatorially Symmetric Cross-Validation (CSCV) PBO."""
+    """Lopez de Prado Combinatorially Symmetric Cross-Validation (CSCV) PBO with bidirectional purge & embargo."""
     m = len(strategy_returns_matrix)
     if m < 2:
         return {"status": "INSUFFICIENT_STRATEGIES", "pbo": None, "passes_pbo_lt_050": False}
@@ -317,9 +318,25 @@ def compute_cscv_pbo(
     s_even = int(n_slices)
     if s_even < 4 or s_even % 2 != 0:
         raise ValueError("n_slices must be an even integer >= 4")
+    if purge_bars < 0:
+        raise ValueError("purge_bars must be >= 0")
+    eff_embargo = int(purge_bars) if embargo_bars is None else int(embargo_bars)
+    if eff_embargo < 0:
+        raise ValueError("embargo_bars must be >= 0")
+
     slice_len = t_len // s_even
     if slice_len < 2:
         return {"status": "INSUFFICIENT_SAMPLE", "pbo": None, "passes_pbo_lt_050": False}
+    # Fail closed if purge+embargo would erase an IS slice adjacent to OOS on both sides
+    if (purge_bars + eff_embargo) >= slice_len:
+        return {
+            "status": "INSUFFICIENT_SLICE_LENGTH_FOR_PURGE_EMBARGO",
+            "slice_len": slice_len,
+            "purge_bars": int(purge_bars),
+            "embargo_bars": eff_embargo,
+            "pbo": None,
+            "passes_pbo_lt_050": False,
+        }
 
     # Build slices (strategy -> slice_idx -> returns list)
     slices: List[List[Sequence[float]]] = []
@@ -336,6 +353,8 @@ def compute_cscv_pbo(
 
     logits: List[float] = []
     underperform_count = 0
+    purge_applied_segments = 0
+    embargo_applied_segments = 0
 
     for is_idx in combos:
         is_set = set(is_idx)
@@ -347,13 +366,24 @@ def compute_cscv_pbo(
             is_vals: List[float] = []
             for bi in is_idx:
                 seg = slices[s_i][bi]
-                if purge_bars > 0 and len(seg) > purge_bars and ((bi + 1) not in is_set):
-                    seg = seg[:-purge_bars]
-                is_vals.extend(seg)
+                # Pre-OOS purge: trim tail of IS slice immediately before an OOS slice
+                trim_tail = purge_bars if (purge_bars > 0 and (bi + 1) < s_even and (bi + 1) not in is_set) else 0
+                # Post-OOS embargo: trim head of IS slice immediately after an OOS slice
+                trim_head = eff_embargo if (eff_embargo > 0 and (bi - 1) >= 0 and (bi - 1) not in is_set) else 0
+                if trim_tail > 0 and s_i == 0:
+                    purge_applied_segments += 1
+                if trim_head > 0 and s_i == 0:
+                    embargo_applied_segments += 1
+                end_pos = len(seg) - trim_tail if trim_tail > 0 else len(seg)
+                seg_clean = seg[trim_head:end_pos]
+                if not seg_clean:
+                    raise ValueError(
+                        f"CSCV slice {bi} became empty after purge={trim_tail}, embargo={trim_head}"
+                    )
+                is_vals.extend(seg_clean)
             oos_vals: List[float] = []
             for bo in oos_idx:
-                seg = slices[s_i][bo]
-                oos_vals.extend(seg)
+                oos_vals.extend(slices[s_i][bo])
             is_sharpes.append(_annualized_sharpe(is_vals, periods_per_year=periods_per_year))
             oos_sharpes.append(_annualized_sharpe(oos_vals, periods_per_year=periods_per_year))
 
@@ -375,9 +405,14 @@ def compute_cscv_pbo(
         "status": "OK",
         "strategy_count": m,
         "n_slices": s_even,
+        "slice_len": slice_len,
         "combinations_evaluated": len(logits),
         "exact_cscv": exact_cscv,
-        "purge_bars": purge_bars,
+        "purge_bars": int(purge_bars),
+        "embargo_bars": eff_embargo,
+        "bidirectional_purge_embargo": (purge_bars > 0 and eff_embargo > 0),
+        "purge_applied_segments": purge_applied_segments,
+        "embargo_applied_segments": embargo_applied_segments,
         "pbo": round(pbo, 6),
         "median_logit": round(statistics.median(logits), 4),
         "passes_pbo_lt_050": pbo < 0.50,
@@ -388,37 +423,76 @@ def evaluate_statistical_suite(
     returns: Sequence[float],
     *,
     n_trials: int = 1,
+    trial_p_values: Optional[Sequence[float]] = None,
+    observed_trial_index: int = 0,
     block_length: int = 20,
     n_boot: int = 10000,
     seed: int = 42,
     strategy_matrix: Optional[Sequence[Sequence[float]]] = None,
     pbo_slices: int = 10,
     purge_bars: int = 0,
+    embargo_bars: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Run HAC, Moving Block Bootstrap, FDR, DSR, and optional CSCV PBO together."""
+    """Run HAC, Moving Block Bootstrap, real-vector BH FDR, DSR, and bidirectional-purge CSCV PBO."""
     hac = compute_newey_west_hac(returns)
     boot = compute_moving_block_bootstrap(returns, block_length=block_length, n_boot=n_boot, seed=seed)
     _, _, skew, kurt = _sample_moments(returns)
+    eff_trials = max(int(n_trials), len(trial_p_values) if trial_p_values is not None else 0, 1)
     dsr = compute_deflated_sharpe_ratio(
         observed_sharpe_annual=hac.get("sharpe_annualized", 0.0) if hac.get("status") == "OK" else 0.0,
         n_obs=len(returns),
-        n_trials=n_trials,
+        n_trials=eff_trials,
         skew=skew,
         kurtosis=kurt,
         n_eff=hac.get("n_eff"),
     )
+
     p_raw = boot.get("p_value_null_alpha")
-    fdr_vals = compute_fdr_bh([p_raw] * max(1, n_trials)) if p_raw is not None else []
+    fdr_status: str
+    fdr_p_values: Optional[List[float]] = None
+    fdr_adjusted_p_value: Optional[float] = None
+    if trial_p_values is not None:
+        if len(trial_p_values) == 0:
+            raise ValueError("trial_p_values must not be empty when provided")
+        validated_ps: List[float] = []
+        for idx, pv in enumerate(trial_p_values):
+            val = float(pv)
+            if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+                raise ValueError(f"trial_p_values[{idx}] out of [0, 1] range: {pv}")
+            validated_ps.append(val)
+        if not (0 <= observed_trial_index < len(validated_ps)):
+            raise ValueError(
+                f"observed_trial_index ({observed_trial_index}) out of bounds for {len(validated_ps)} trial_p_values"
+            )
+        fdr_p_values = compute_fdr_bh(validated_ps)
+        fdr_adjusted_p_value = fdr_p_values[observed_trial_index]
+        fdr_status = "COMPUTED_FROM_TRIAL_P_VALUES"
+    elif eff_trials == 1 and p_raw is not None:
+        fdr_p_values = [round(float(p_raw), 6)]
+        fdr_adjusted_p_value = fdr_p_values[0]
+        fdr_status = "SINGLE_TRIAL_UNADJUSTED"
+    else:
+        # Never duplicate [p_raw] * n_trials (that produces a mathematical no-op under BH FDR).
+        fdr_status = "NOT_COMPUTED_MISSING_TRIAL_P_VALUES"
+
     pbo = (
-        compute_cscv_pbo(strategy_matrix, n_slices=pbo_slices, purge_bars=purge_bars, seed=seed)
+        compute_cscv_pbo(
+            strategy_matrix,
+            n_slices=pbo_slices,
+            purge_bars=purge_bars,
+            embargo_bars=embargo_bars,
+            seed=seed,
+        )
         if strategy_matrix is not None and len(strategy_matrix) >= 2
         else {"status": "NOT_COMPUTED_SINGLE_STRATEGY", "pbo": None, "passes_pbo_lt_050": None}
     )
     return {
         "newey_west_hac": hac,
         "block_bootstrap": boot,
-        "fdr_adjusted_p_value": fdr_vals[0] if fdr_vals else None,
-        "passes_permutation_p_lt_005": (fdr_vals[0] < 0.05) if fdr_vals else None,
+        "fdr_status": fdr_status,
+        "fdr_p_values": fdr_p_values,
+        "fdr_adjusted_p_value": fdr_adjusted_p_value,
+        "passes_permutation_p_lt_005": (fdr_adjusted_p_value < 0.05) if fdr_adjusted_p_value is not None else None,
         "dsr": dsr,
         "pbo": pbo,
         "odr_11_status": "OWNER_DECISION_REQUIRED",
