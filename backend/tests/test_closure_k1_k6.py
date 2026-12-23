@@ -789,6 +789,171 @@ class TestClosureK6Ops(unittest.TestCase):
             adapter_b.close()
             adapter_a.close()
 
+    def test_round4_3_http_ops_halt_endpoints_security_and_no_secret_leak(self) -> None:
+        import json
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from backend.app.http_server import make_handler
+        from backend.app.ops.watchdog import get_ops_halt_state, set_ops_halt
+        from backend.app.security import SecurityConfig
+
+        admin_tok = "r43-http-admin-token-0123456789abcdef"
+        op_tok = "r43-http-operator-token-0123456789abc"
+        rd_tok = "r43-http-reader-token-0123456789abcde"
+        sec_cfg = SecurityConfig(
+            env="development",
+            read_token=rd_tok,
+            api_token=op_tok,
+            admin_token=admin_tok,
+            allowed_origins=("http://localhost:3000",),
+            rate_limit_per_min=300,
+        )
+        no_admin_cfg = SecurityConfig(
+            env="development",
+            read_token=None,
+            api_token=None,
+            admin_token=None,
+            allowed_origins=("http://localhost:3000",),
+            rate_limit_per_min=300,
+        )
+
+        def _http_call(base_url: str, method: str, path: str, body: dict | None = None, auth_header: str | None = None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"Content-Type": "application/json"}
+            if auth_header is not None:
+                headers["Authorization"] = auth_header
+            req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return resp.status, json.loads(raw), raw
+            except urllib.error.HTTPError as err:
+                raw = err.read().decode("utf-8")
+                return err.code, json.loads(raw), raw
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td) / "r43_http_halt.db")
+            svc = ArfezStage1Service(env="development", sqlite_db_path=db_path)
+            adapter = svc._require_portfolio().adapter
+            set_ops_halt(adapter, reason="HTTP_TEST_HALT", source="WATCHDOG")
+            self.assertTrue(get_ops_halt_state(adapter)["halted"])
+
+            # 1. Server with NO ARFEZ_ADMIN_TOKEN in development mode MUST fail closed (503)
+            srv_no_admin = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(svc, security_config=no_admin_cfg))
+            t_no = threading.Thread(target=srv_no_admin.serve_forever, daemon=True)
+            t_no.start()
+            try:
+                url_no = f"http://127.0.0.1:{srv_no_admin.server_port}"
+                code, data, raw = _http_call(
+                    url_no,
+                    "POST",
+                    "/api/ops/halt/clear",
+                    {
+                        "actor_id": "owner",
+                        "approval_ticket_id": "INC-43-0",
+                        "approval_reason": "no token env",
+                        "manual_approval_confirmed": True,
+                    },
+                )
+                self.assertEqual(code, 503)
+                self.assertEqual(data["error"], "ADMIN_TOKEN_NOT_CONFIGURED")
+                self.assertTrue(get_ops_halt_state(adapter)["halted"])
+            finally:
+                srv_no_admin.shutdown()
+                srv_no_admin.server_close()
+
+            # 2. Server with real ADMIN/OPERATOR/READER tokens
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(svc, security_config=sec_cfg))
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{srv.server_port}"
+                valid_body = {
+                    "actor_id": "ops-lead@arfez.local",
+                    "approval_ticket_id": "INC-2026-4301",
+                    "approval_reason": "Verified locks and hashes restored",
+                    "manual_approval_confirmed": True,
+                }
+
+                # Missing / malformed / invalid token -> 401
+                for hdr in (None, "Basic xyz", "Bearer wrong-token"):
+                    code, _d, raw = _http_call(url, "POST", "/api/ops/halt/clear", valid_body, auth_header=hdr)
+                    self.assertEqual(code, 401)
+                    self.assertNotIn(admin_tok, raw)
+                    self.assertNotIn("wrong-token", raw)
+                    self.assertTrue(get_ops_halt_state(adapter)["halted"])
+
+                # READER / OPERATOR tokens -> 403
+                for tok in (rd_tok, op_tok):
+                    code, _d, raw = _http_call(url, "POST", "/api/ops/halt/clear", valid_body, auth_header=f"Bearer {tok}")
+                    self.assertEqual(code, 403)
+                    self.assertNotIn(tok, raw)
+                    self.assertNotIn(admin_tok, raw)
+                    self.assertTrue(get_ops_halt_state(adapter)["halted"])
+
+                # Spoofed role/identity/hmac fields in body -> 400 (even with valid ADMIN token!)
+                for spoof_patch in (
+                    {"actor_role": "PROJECT_OWNER"},
+                    {"approved_by": "owner@arfez.local"},
+                    {"role": "ADMIN"},
+                    {"verification_hmac": "0" * 64},
+                    {"auth_context": {"role": "ADMIN"}},
+                    {"admin_token": admin_tok},
+                ):
+                    spoof_body = dict(valid_body, **spoof_patch)
+                    code, data, raw = _http_call(url, "POST", "/api/ops/halt/clear", spoof_body, auth_header=f"Bearer {admin_tok}")
+                    self.assertEqual(code, 400)
+                    self.assertIn("SPOOFED_AUTH_FIELDS_REJECTED", data.get("detail", ""))
+                    self.assertNotIn(admin_tok, raw)
+                    self.assertTrue(get_ops_halt_state(adapter)["halted"])
+
+                # Unconfirmed manual approval (False or string "true") -> 400
+                for bad_confirm in (False, "true", 1):
+                    code, _d, _raw = _http_call(
+                        url,
+                        "POST",
+                        "/api/ops/halt/clear",
+                        dict(valid_body, manual_approval_confirmed=bad_confirm),
+                        auth_header=f"Bearer {admin_tok}",
+                    )
+                    self.assertEqual(code, 400)
+                    self.assertTrue(get_ops_halt_state(adapter)["halted"])
+
+                # Authorized ADMIN clear -> 200 and zero secrets/HMAC in response
+                code, cleared, raw = _http_call(url, "POST", "/api/ops/halt/clear", valid_body, auth_header=f"Bearer {admin_tok}")
+                self.assertEqual(code, 200)
+                self.assertFalse(cleared["halted"])
+                self.assertEqual(cleared["status"], "RUNNING")
+                self.assertEqual(cleared["role"], "ADMIN")
+                self.assertEqual(cleared["approval_ticket_id"], "INC-2026-4301")
+                for secret_val in (admin_tok, op_tok, rd_tok, "verification_hmac", "Bearer"):
+                    self.assertNotIn(secret_val, raw)
+                self.assertFalse(get_ops_halt_state(adapter)["halted"])
+
+                # GET /api/ops/halt with READER token -> 200, audit_chain valid
+                code_get, status_body, raw_get = _http_call(url, "GET", "/api/ops/halt", auth_header=f"Bearer {rd_tok}")
+                self.assertEqual(code_get, 200)
+                self.assertFalse(status_body["halted"])
+                self.assertTrue(status_body["audit_chain"]["ok"])
+                self.assertEqual(status_body["audit_chain"]["event_count"], 2)
+                self.assertNotIn(admin_tok, raw_get)
+                self.assertNotIn("verification_hmac", raw_get)
+
+                # Tampering audit row surfaces as audit_chain.ok=False
+                adapter.conn.execute("UPDATE ops_halt_audit SET reason = 'FORGED' WHERE event_type = 'HALT_CLEARED'")
+                adapter.conn.commit()
+                code_tamper, tamper_body, _ = _http_call(url, "GET", "/api/ops/halt", auth_header=f"Bearer {rd_tok}")
+                self.assertEqual(code_tamper, 200)
+                self.assertFalse(tamper_body["audit_chain"]["ok"])
+                self.assertEqual(tamper_body["audit_chain"]["reason"], "RECORD_HASH_MISMATCH")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

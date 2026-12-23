@@ -760,6 +760,82 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
                 )["verified"]
             )
 
+            # Wrong server secret (signed with attacker key) MUST fail closed
+            wrong_secret_ev = _signed_survivorship_fixture(
+                rows,
+                membership_rows=mem_rows,
+                delisting_rows=dl_rows,
+                corporate_action_rows=ca_rows,
+                signing_secret="attacker-wrong-secret-0123456789-fake",
+                source="SERVER_ARCHIVE",
+            )
+            ws_res = verify_survivorship_evidence(
+                universe_status="SURVIVORSHIP_FREE",
+                survivorship_evidence=wrong_secret_ev,
+                dataset_rows=rows,
+                membership_rows=mem_rows,
+                delisting_rows=dl_rows,
+                corporate_action_rows=ca_rows,
+            )
+            self.assertFalse(ws_res["verified"])
+            self.assertIn("provider_attestation_signature_invalid", ws_res["missing_requirements"])
+
+            # Non-finite delisting return (NaN) MUST fail closed
+            nan_dl = [{"security_id": "SEC_DELISTED", "delisting_date": str(dr[0]), "final_return": float("nan")}]
+            nan_res = verify_survivorship_evidence(
+                universe_status="SURVIVORSHIP_FREE",
+                survivorship_evidence=ev_env,
+                dataset_rows=rows,
+                membership_rows=mem_rows,
+                delisting_rows=nan_dl,
+                corporate_action_rows=ca_rows,
+            )
+            self.assertFalse(nan_res["verified"])
+            self.assertFalse(nan_res["delisting_rows_verified"])
+
+            # Out-of-range corporate action row MUST fail closed
+            oor_ca = [{"security_id": "SEC_A", "action_type": "SPLIT", "ex_date": "2018-05-01", "ratio": 2.0}]
+            oor_ca_res = verify_survivorship_evidence(
+                universe_status="SURVIVORSHIP_FREE",
+                survivorship_evidence=ev_env,
+                dataset_rows=rows,
+                membership_rows=mem_rows,
+                delisting_rows=dl_rows,
+                corporate_action_rows=oor_ca,
+            )
+            self.assertFalse(oor_ca_res["verified"])
+            self.assertFalse(oor_ca_res["corporate_action_rows_verified"])
+
+            # Membership rows entirely outside dataset date range MUST fail closed
+            oor_mem = [
+                {"index_code": "SP500", "security_id": "SEC_A", "effective_from": "2010-01-01", "effective_to": "2011-01-01"},
+                {"index_code": "SP500", "security_id": "SEC_B", "effective_from": "2010-01-01", "effective_to": "2011-01-01"},
+            ]
+            oor_mem_res = verify_survivorship_evidence(
+                universe_status="SURVIVORSHIP_FREE",
+                survivorship_evidence=ev_env,
+                dataset_rows=rows,
+                membership_rows=oor_mem,
+                delisting_rows=dl_rows,
+                corporate_action_rows=ca_rows,
+            )
+            self.assertFalse(oor_mem_res["verified"])
+            self.assertFalse(oor_mem_res["membership_rows_verified"])
+
+            # Tampered dataset row reusing valid signature MUST fail closed
+            tampered_row = [dict(r) for r in rows]
+            tampered_row[0]["raw_return"] = float(tampered_row[0]["raw_return"]) + 0.5
+            tr_res = verify_survivorship_evidence(
+                universe_status="SURVIVORSHIP_FREE",
+                survivorship_evidence=ev_env,
+                dataset_rows=tampered_row,
+                membership_rows=mem_rows,
+                delisting_rows=dl_rows,
+                corporate_action_rows=ca_rows,
+            )
+            self.assertFalse(tr_res["verified"])
+            self.assertFalse(tr_res["sha256_verified"])
+
     def test_pit_dataset_builder_manifest_defaults_unverified(self) -> None:
         builder = PitDatasetBuilder()
         rows = [

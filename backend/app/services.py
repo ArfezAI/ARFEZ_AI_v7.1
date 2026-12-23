@@ -446,3 +446,102 @@ class ArfezStage1Service:
             gate_results=gate_results,
             decision=decision,
         )
+
+    def get_ops_halt_status(self) -> Dict[str, Any]:
+        """Return safe read-only global HALT state and hash-chain audit integrity summary."""
+        from backend.app.ops.watchdog import get_ops_halt_state, verify_ops_halt_audit_chain
+
+        adapter = self._require_portfolio().adapter
+        state = get_ops_halt_state(adapter)
+        chain = verify_ops_halt_audit_chain(adapter)
+        return {
+            "gate_id": state.get("gate_id"),
+            "halted": bool(state.get("halted")),
+            "status": state.get("status"),
+            "reason": state.get("reason"),
+            "source": state.get("source"),
+            "halted_at_utc": state.get("halted_at_utc"),
+            "cleared_by": state.get("cleared_by"),
+            "cleared_at_utc": state.get("cleared_at_utc"),
+            "updated_at_utc": state.get("updated_at_utc"),
+            "audit_chain": {
+                "ok": bool(chain.get("ok")),
+                "event_count": int(chain.get("event_count", 0)),
+                "broken_event_id": chain.get("broken_event_id"),
+                "reason": chain.get("reason"),
+            },
+            "live_execution_allowed": False,
+        }
+
+    def clear_ops_halt_with_auth(
+        self,
+        payload: Dict[str, Any],
+        *,
+        authorization_header: str | None,
+        security_config: Any,
+    ) -> Dict[str, Any]:
+        """Clear persistent DEGRADED_HALT strictly via server-verified ARFEZ_ADMIN_TOKEN OpsAuthContext.
+
+        Never trusts client-supplied role/approval/signature fields and never echoes tokens or HMACs.
+        """
+        from backend.app.ops.watchdog import clear_ops_halt, issue_halt_clear_auth_context
+
+        if not isinstance(payload, dict):
+            raise ValueError("JSON body must be an object")
+
+        forbidden_client_keys = {
+            "actor_role",
+            "role",
+            "approved_by",
+            "is_admin",
+            "admin",
+            "auth_context",
+            "verification_hmac",
+            "cleared_by",
+            "admin_token",
+            "token",
+            "authorization",
+        }
+        present_forbidden = sorted(k for k in payload.keys() if str(k).strip().lower() in forbidden_client_keys)
+        if present_forbidden:
+            raise ValueError(
+                f"SPOOFED_AUTH_FIELDS_REJECTED: Client may not supply {present_forbidden}; "
+                "authorization is derived strictly from server-verified Bearer token."
+            )
+
+        if payload.get("manual_approval_confirmed") is not True:
+            raise PermissionError("HALT_CLEAR_DENIED: manual_approval_confirmed must be boolean true")
+
+        actor_id = str(payload.get("actor_id") or "").strip()
+        approval_ticket_id = str(payload.get("approval_ticket_id") or "").strip()
+        approval_reason = str(payload.get("approval_reason") or "").strip()
+        if not actor_id or not approval_ticket_id or not approval_reason:
+            raise ValueError("actor_id, approval_ticket_id, and approval_reason are required")
+
+        auth_ctx = issue_halt_clear_auth_context(
+            authorization_header=authorization_header,
+            actor_id=actor_id,
+            approval_ticket_id=approval_ticket_id,
+            security_config=security_config,
+        )
+        adapter = self._require_portfolio().adapter
+        result = clear_ops_halt(
+            adapter,
+            auth_context=auth_ctx,
+            approval_reason=approval_reason,
+            manual_approval_confirmed=True,
+            security_config=security_config,
+        )
+        # Return minimal non-sensitive audit receipt (no tokens, headers, or verification_hmac).
+        return {
+            "gate_id": result["gate_id"],
+            "halted": result["halted"],
+            "status": result["status"],
+            "cleared_by": result["cleared_by"],
+            "role": result["role"],
+            "approval_ticket_id": result["approval_ticket_id"],
+            "reason": result["reason"],
+            "event_id": result["event_id"],
+            "record_hash": result["record_hash"],
+            "live_execution_allowed": False,
+        }

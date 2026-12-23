@@ -49,12 +49,12 @@ class TestLivePostgreSQL15ConcurrencyAndDurability(unittest.TestCase):
         cfg = resolve_database_config(env="shadow", database_url=LIVE_PG_URL)
         return PostgresAdapter(cfg)
 
-    def test_01_migrations_0001_to_0004_idempotent(self) -> None:
+    def test_01_migrations_0001_to_0005_idempotent(self) -> None:
         adapter = self._new_adapter()
         try:
             first = adapter.apply_migrations(DEFAULT_MIGRATIONS_DIR)
             second = adapter.apply_migrations(DEFAULT_MIGRATIONS_DIR)
-            self.assertGreaterEqual(len(first), 4)
+            self.assertGreaterEqual(len(first), 5)
             self.assertTrue(all(row["status"] in ("APPLIED", "ALREADY_APPLIED") for row in first))
             self.assertTrue(all(row["status"] == "ALREADY_APPLIED" for row in second))
         finally:
@@ -291,6 +291,63 @@ class TestLivePostgreSQL15ConcurrencyAndDurability(unittest.TestCase):
             self.assertEqual(set(matching), set(job_keys))
         finally:
             adapter.close()
+
+    def test_05_two_worker_halt_race_and_rollback(self) -> None:
+        """Real PostgreSQL 15+ test: Worker A claims -> Worker B triggers HALT -> ABORTED_BY_HALT (never SUCCEEDED), no post-HALT claim, rollback holds."""
+        from backend.app.ops.watchdog import get_ops_halt_state, set_ops_halt, verify_ops_halt_audit_chain
+
+        tag = uuid.uuid4().hex[:8]
+        adapter_a = self._new_adapter()
+        adapter_b = self._new_adapter()
+        try:
+            adapter_a.apply_migrations(DEFAULT_MIGRATIONS_DIR)
+            sched = JobScheduler(adapter_a)
+            now = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+            key_mid = f"pg:halt:mid:{tag}"
+            key_after = f"pg:halt:after:{tag}"
+            sched.enqueue_one(f"pg_mid_{tag}", "UNIFIED_CYCLE_DRY_RUN", job_key=key_mid, payload={"snapshot": {"x": 1}}, now_utc=now)
+            sched.enqueue_one(f"pg_after_{tag}", "UNIFIED_CYCLE_DRY_RUN", job_key=key_after, payload={"snapshot": {"x": 2}}, now_utc=now)
+
+            # Force clean RUNNING gate before sub-test (without touching real prod data)
+            with adapter_a.transaction() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE ops_halt_state SET halted = FALSE, status = 'RUNNING' WHERE gate_id = 'GLOBAL'")
+
+            # Worker A runs handler; Worker B triggers global HALT concurrently in another connection
+            def _mid_handler(_payload: Dict[str, Any]) -> Dict[str, Any]:
+                set_ops_halt(adapter_b, reason=f"PG_RACE_HALT_{tag}", source="WORKER_B", now_utc=now)
+                return {"status": "OK"}
+
+            worker_a = JobWorker(adapter_a, {"UNIFIED_CYCLE_DRY_RUN": _mid_handler}, worker_id=f"pg-wa-{tag}")
+            out_mid = worker_a.run_once(now_utc=now)
+            self.assertEqual(out_mid["status"], "ABORTED_BY_HALT")
+            self.assertTrue(get_ops_halt_state(adapter_a)["halted"])
+
+            # Post-HALT job MUST NOT be claimed
+            out_after = worker_a.run_once(now_utc=now)
+            self.assertEqual(out_after["status"], "HALTED")
+
+            with adapter_a.transaction() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT status FROM job_runs WHERE job_key = %s", (key_mid,))
+                    self.assertEqual(cur.fetchone()[0], "ABORTED_BY_HALT")
+                    cur.execute("SELECT status, attempts FROM job_runs WHERE job_key = %s", (key_after,))
+                    row_after = cur.fetchone()
+                    self.assertEqual(row_after[0], "PENDING")
+                    self.assertEqual(int(row_after[1]), 0)
+
+            self.assertTrue(verify_ops_halt_audit_chain(adapter_a)["ok"])
+
+            # Transaction rollback check on ops_halt_state
+            with self.assertRaises(RuntimeError):
+                with adapter_a.transaction() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("UPDATE ops_halt_state SET halted = FALSE, status = 'RUNNING' WHERE gate_id = 'GLOBAL'")
+                    raise RuntimeError("FORCE_HALT_ROLLBACK")
+            self.assertTrue(get_ops_halt_state(adapter_a)["halted"])
+        finally:
+            adapter_b.close()
+            adapter_a.close()
 
 
 if __name__ == "__main__":

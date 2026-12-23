@@ -290,3 +290,45 @@ def agent_get_report(report_id: str) -> Dict[str, Any]:
     if rep is None:
         raise HTTPException(status_code=404, detail="Report not found")
     return rep
+
+
+@app.get("/api/ops/halt")
+def ops_halt_status() -> Dict[str, Any]:
+    return service.get_ops_halt_status()
+
+
+@app.post("/api/ops/halt/clear")
+def ops_halt_clear(request: Request, payload: Dict[str, Any] = Body(...)) -> Any:
+    if not security_config.admin_token:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "ADMIN_TOKEN_NOT_CONFIGURED",
+                "detail": "ARFEZ_ADMIN_TOKEN must be configured on the server (fail-closed).",
+            },
+        )
+    try:
+        return service.clear_ops_halt_with_auth(
+            payload,
+            authorization_header=request.headers.get("authorization"),
+            security_config=security_config,
+        )
+    except PermissionError as exc:
+        msg = str(exc)
+        if "Missing or malformed" in msg:
+            return JSONResponse(
+                status_code=401,
+                content={"error": "UNAUTHORIZED", "detail": "Missing or malformed Authorization: Bearer token"},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if "manual_approval_confirmed" in msg:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "MANUAL_APPROVAL_REQUIRED", "detail": "manual_approval_confirmed must be boolean true"},
+            )
+        return JSONResponse(
+            status_code=403,
+            content={"error": "FORBIDDEN", "detail": "Invalid or insufficient-privilege bearer token (ADMIN required)"},
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        return JSONResponse(status_code=400, content={"error": "BAD_REQUEST", "detail": str(exc)})

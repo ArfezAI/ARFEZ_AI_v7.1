@@ -29,6 +29,9 @@ def dispatch_request(
     path: str,
     body: Dict[str, Any] | None = None,
     query: Dict[str, list[str]] | None = None,
+    *,
+    authorization_header: str | None = None,
+    security_config: SecurityConfig | None = None,
 ) -> Tuple[int, Dict[str, Any]]:
     payload = body or {}
     qs = query or {}
@@ -55,6 +58,8 @@ def dispatch_request(
                 return 200, service.get_portfolio_reconciliation()
             if path == "/api/paper/gate":
                 return 200, service.get_paper_gate_evaluation()
+            if path == "/api/ops/halt":
+                return 200, service.get_ops_halt_status()
             if path == "/api/agents/reports":
                 a_id = qs.get("agent_id", [None])[0]
                 wf = qs.get("workflow_mode", [None])[0]
@@ -113,6 +118,26 @@ def dispatch_request(
                 return 200, service.archive_agent_report(payload)
             if path == "/api/gates/paper-status":
                 return 200, service.get_paper_gate_status(str(payload.get("kill_switch_state", "NORMAL")))
+            if path == "/api/ops/halt/clear":
+                sec_cfg = security_config if security_config is not None else load_security_config()
+                if not sec_cfg.admin_token:
+                    return 503, {
+                        "error": "ADMIN_TOKEN_NOT_CONFIGURED",
+                        "detail": "ARFEZ_ADMIN_TOKEN must be configured on the server (fail-closed).",
+                    }
+                try:
+                    return 200, service.clear_ops_halt_with_auth(
+                        payload,
+                        authorization_header=authorization_header,
+                        security_config=sec_cfg,
+                    )
+                except PermissionError as exc:
+                    msg = str(exc)
+                    if "Missing or malformed" in msg:
+                        return 401, {"error": "UNAUTHORIZED", "detail": "Missing or malformed Authorization: Bearer token"}
+                    if "manual_approval_confirmed" in msg:
+                        return 400, {"error": "MANUAL_APPROVAL_REQUIRED", "detail": "manual_approval_confirmed must be boolean true"}
+                    return 403, {"error": "FORBIDDEN", "detail": "Invalid or insufficient-privilege bearer token (ADMIN required)"}
         except DatabaseUnavailableError as exc:
             return 503, {"error": "DATABASE_UNAVAILABLE", "service_state": "DEGRADED_HALT", "detail": str(exc)}
         except ContractValidationError as exc:
@@ -212,7 +237,14 @@ def make_handler(
             except ValueError as exc:
                 self._send_json(400, {"error": "INVALID_JSON", "detail": str(exc)})
                 return
-            code, data = dispatch_request(service, "POST", parsed_path, body)
+            code, data = dispatch_request(
+                service,
+                "POST",
+                parsed_path,
+                body,
+                authorization_header=self.headers.get("Authorization"),
+                security_config=sec_cfg,
+            )
             self._send_json(code, data)
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002

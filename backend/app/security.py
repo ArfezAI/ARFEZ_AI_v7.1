@@ -104,7 +104,7 @@ def required_role_for_route(method: str, path: str) -> str:
         return "PUBLIC"
     if m == "GET":
         return "READER"
-    if path in ("/api/risk/kill-switch", "/api/gates/paper-status"):
+    if path in ("/api/risk/kill-switch", "/api/gates/paper-status", "/api/ops/halt/clear"):
         return "ADMIN"
     return "OPERATOR"
 
