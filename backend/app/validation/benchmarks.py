@@ -176,6 +176,21 @@ def evaluate_equal_weight_benchmark(
             missing_days += 1
             continue
 
+        # ALWAYS verify previously held, non-settled symbols BEFORE rebalancing/overwriting weights
+        if active_weights:
+            phase_label = "MONTH_REBALANCE" if month_key != prev_month else "INTRA_MONTH"
+            for sym, w in list(active_weights.items()):
+                if w > 0.0 and sym not in settled_delisted and sym not in day_rows:
+                    unresolved_missing.append(
+                        {
+                            "date": d,
+                            "symbol": sym,
+                            "held_weight": round(w, 6),
+                            "phase": phase_label,
+                            "reason": "MISSING_BAR_OR_DELISTING_RETURN",
+                        }
+                    )
+
         rebalance_cost = 0.0
         if month_key != prev_month or not active_weights:
             target_n = len(day_rows)
@@ -186,13 +201,6 @@ def evaluate_equal_weight_benchmark(
             active_weights = new_weights
             settled_delisted.clear()
             prev_month = month_key
-        else:
-            # Check every currently held, non-settled symbol for missing/unknown delisting return
-            for sym, w in list(active_weights.items()):
-                if w > 0.0 and sym not in settled_delisted and sym not in day_rows:
-                    unresolved_missing.append(
-                        {"date": d, "symbol": sym, "held_weight": round(w, 6), "reason": "MISSING_BAR_OR_DELISTING_RETURN"}
-                    )
 
         port_r = sum(
             w * day_rows[sym] for sym, w in active_weights.items() if sym in day_rows

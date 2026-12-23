@@ -20,6 +20,7 @@ from backend.app.validation.pit_contract_checks import (
 from backend.app.validation.pit_dataset import (
     PitDataset,
     PitDatasetBuilder,
+    verify_survivorship_evidence,
 )
 from backend.app.validation.pit_enforcer import (
     run_canary_leakage_probe,
@@ -51,6 +52,7 @@ __all__ = [
     "select_latest_pit_revision",
     "PitDataset",
     "PitDatasetBuilder",
+    "verify_survivorship_evidence",
     "verify_slice_pit",
     "run_canary_leakage_probe",
     "FoldStrategy",

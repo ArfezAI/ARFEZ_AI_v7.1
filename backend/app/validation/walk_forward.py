@@ -21,6 +21,7 @@ from backend.app.validation.benchmarks import (
     evaluate_spy_benchmark,
 )
 from backend.app.validation.pit_contract_checks import PITViolationError
+from backend.app.validation.pit_dataset import verify_survivorship_evidence
 from backend.app.validation.pit_enforcer import verify_slice_pit
 from backend.app.validation.statistics import (
     compute_autocorrelations,
@@ -45,6 +46,44 @@ def _row_entity_key(row: Dict[str, Any]) -> str:
 def _sha256_canonical(obj: Any) -> str:
     raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+_PERTURB_TARGET_FIELDS = (
+    "raw_return",
+    "strategy_return",
+    "total_return",
+    "return",
+    "forward_return",
+    "target",
+    "label",
+    "y",
+    "close",
+)
+
+
+def _perturb_train_rows(train_rows: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], bool]:
+    """Deterministically perturb numeric target/return fields while keeping dates identical.
+
+    Returns (perturbed_rows, signal_changed).
+    """
+    perturbed: List[Dict[str, Any]] = []
+    changed = False
+    for row in train_rows:
+        nr = dict(row)
+        for field in _PERTURB_TARGET_FIELDS:
+            val = nr.get(field)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                fval = float(val)
+                if field == "close":
+                    new_val = fval * 0.5 + 1.0
+                else:
+                    # Negate (and shift if exact zero so zero-only targets still change)
+                    new_val = -fval if abs(fval) > 1e-12 else 0.01
+                if new_val != fval:
+                    nr[field] = new_val
+                    changed = True
+        perturbed.append(nr)
+    return perturbed, changed
 
 
 def _max_drawdown(returns: Sequence[float]) -> float:
@@ -269,9 +308,10 @@ class WalkForwardRunner:
         *,
         strategy_factory: Optional[Callable[[], FoldStrategy]] = None,
         universe_status: str = "LIMITED_DATA",
+        survivorship_evidence: Optional[Dict[str, Any]] = None,
         spy_returns: Optional[Sequence[Dict[str, Any]]] = None,
         universe_bars_by_date: Optional[Dict[str, List[Dict[str, Any]]]] = None,
-        n_trials: int = 1,
+        n_trials: Optional[int] = None,
         trial_p_values: Optional[Sequence[float]] = None,
         observed_trial_index: int = 0,
         bootstrap_n: int = 10000,
@@ -319,6 +359,9 @@ class WalkForwardRunner:
         all_fresh_instances = True
         all_fingerprints_valid = True
         all_train_hashes_distinct = True
+        all_deterministic_repeat = True
+        all_data_sensitive = True
+        all_perturbable = True
         seen_train_hashes: Set[str] = set()
 
         fold_summaries: List[Dict[str, Any]] = []
@@ -383,6 +426,9 @@ class WalkForwardRunner:
                 fp_str = "PRECOMPUTED_REPLAY_NO_RETRAIN"
                 inst_fresh = False
                 fp_valid = False
+                det_repeat_ok = False
+                data_sens_ok = False
+                probe_status = "PRECOMPUTED_REPLAY"
                 inst_hash = None
             else:
                 assert strategy_factory is not None
@@ -391,7 +437,9 @@ class WalkForwardRunner:
                 if not inst_fresh:
                     all_fresh_instances = False
                 seen_instances.append(strategy)
-                inst_hash = hashlib.sha256(f"fold:{f['fold']}:idx:{len(seen_instances)}:{id(strategy)}".encode("utf-8")).hexdigest()[:16]
+                inst_hash = hashlib.sha256(
+                    f"fold:{f['fold']}:idx:{len(seen_instances)}:{id(strategy)}".encode("utf-8")
+                ).hexdigest()[:16]
 
                 is_cutoff_date = str(f["is_end"])
                 strategy.fit(train_rows, is_cutoff_date=is_cutoff_date)
@@ -411,6 +459,42 @@ class WalkForwardRunner:
                     raise ValueError(
                         f"Fold {f['fold']} predict() returned {len(preds)} rows for {len(test_rows)} inputs"
                     )
+
+                # Empirical Probe 1: Determinism / Repeatability on identical train_rows
+                # Catches random nonces, counters, UUIDs, and non-deterministic fake fingerprints.
+                s_repeat = strategy_factory()
+                if s_repeat is strategy:
+                    det_repeat_ok = False
+                    all_fresh_instances = False
+                else:
+                    s_repeat.fit(train_rows, is_cutoff_date=is_cutoff_date)
+                    fp_repeat = str(s_repeat.get_artifact_fingerprint() or "").strip()
+                    preds_repeat = s_repeat.predict(test_rows)
+                    det_repeat_ok = (fp_repeat == fp_str) and (preds_repeat == preds)
+                if not det_repeat_ok:
+                    all_deterministic_repeat = False
+
+                # Empirical Probe 2: Data/Label Sensitivity on perturbed train_rows (dates unchanged)
+                # Catches no-op fit() and date-only/cutoff-only fake fingerprints.
+                perturbed_train, has_signal = _perturb_train_rows(train_rows)
+                if not has_signal:
+                    all_perturbable = False
+                    data_sens_ok = False
+                    probe_status = "PROBE_INCONCLUSIVE_NO_PERTURBABLE_SIGNAL"
+                else:
+                    s_pert = strategy_factory()
+                    if s_pert is strategy:
+                        data_sens_ok = False
+                        all_fresh_instances = False
+                        probe_status = "FAILED_SINGLETON_INSTANCE"
+                    else:
+                        s_pert.fit(perturbed_train, is_cutoff_date=is_cutoff_date)
+                        fp_pert = str(s_pert.get_artifact_fingerprint() or "").strip()
+                        preds_pert = s_pert.predict(test_rows)
+                        data_sens_ok = (fp_pert != fp_str) or (preds_pert != preds)
+                        probe_status = "PASSED" if (det_repeat_ok and data_sens_ok) else "FAILED_SENSITIVITY_OR_REPEATABILITY"
+                if not data_sens_ok:
+                    all_data_sensitive = False
 
                 # Aggregate panel predictions by date (equal-weighted) for portfolio-level daily return series
                 date_buckets = defaultdict(list)
@@ -444,6 +528,9 @@ class WalkForwardRunner:
                     "train_slice_sha256": train_slice_sha,
                     "train_state_sha256": fp_str,
                     "fingerprint_valid": fp_valid,
+                    "deterministic_repeat_ok": det_repeat_ok,
+                    "data_sensitive_ok": data_sens_ok,
+                    "retrain_probe_status": probe_status,
                     "oos_sharpe": round(_annualized_sharpe(fold_rets), 4),
                     "oos_max_dd": round(_max_drawdown(fold_rets), 4),
                 }
@@ -452,6 +539,7 @@ class WalkForwardRunner:
         # Evidence-based retraining verification (never hardcoded True)
         if precomputed_mode:
             retrained_verified = False
+            proof_strength = "NONE_PRECOMPUTED_REPLAY"
         else:
             distinct_fp_ok = (len(folds) == 1) or (len(set(fold_fingerprints)) > 1)
             retrained_verified = (
@@ -459,7 +547,11 @@ class WalkForwardRunner:
                 and all_fingerprints_valid
                 and all_train_hashes_distinct
                 and distinct_fp_ok
+                and all_deterministic_repeat
+                and all_perturbable
+                and all_data_sensitive
             )
+            proof_strength = "EMPIRICAL_REPEATABILITY_AND_PERTURBATION_PROBE"
 
         # Honest purge+embargo verification: requires both pre-OOS purging AND real post-OOS embargo enforcement
         if precomputed_mode:
@@ -521,12 +613,16 @@ class WalkForwardRunner:
                 equal_weight_result=eqw_res,
             )
 
+        survivorship_audit = verify_survivorship_evidence(
+            universe_status=universe_status,
+            survivorship_evidence=survivorship_evidence,
+        )
         audit = compute_lookahead_audit(
             pit_check_passed=pit_all_passed,
             chronological_strict=chronological_strict,
             purged_and_embargoed=purged_and_embargoed_ok,
             retrained_per_fold=retrained_verified,
-            survivorship_verified=(universe_status.upper() == "SURVIVORSHIP_FREE"),
+            survivorship_verified=survivorship_audit["verified"],
         )
         spec_compliant = (
             self.splitter.is_window == SPEC_IS_WINDOW
@@ -541,6 +637,7 @@ class WalkForwardRunner:
             "spec_compliant_189_63": spec_compliant,
             "min_oos_folds_met": len(fold_summaries) >= SPEC_MIN_OOS_FOLDS,
             "universe_status": universe_status.upper(),
+            "survivorship_audit": survivorship_audit,
             "fold_count": len(fold_summaries),
             "oos_observation_count": len(oos_concat),
             "oos_sharpe_annualized": round(agg_sharpe, 4),
@@ -552,9 +649,13 @@ class WalkForwardRunner:
             "pit_violations": pit_violations,
             "retrained_per_fold": retrained_verified,
             "retrain_evidence": {
+                "proof_strength": proof_strength,
                 "all_fresh_instances": all_fresh_instances,
                 "all_fingerprints_valid": all_fingerprints_valid,
                 "all_train_hashes_distinct": all_train_hashes_distinct,
+                "all_deterministic_repeat": (not precomputed_mode) and all_deterministic_repeat,
+                "all_perturbable": (not precomputed_mode) and all_perturbable,
+                "all_data_sensitive": (not precomputed_mode) and all_data_sensitive,
                 "unique_fingerprint_count": len(set(fold_fingerprints)),
             },
             **audit,

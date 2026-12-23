@@ -422,7 +422,7 @@ def compute_cscv_pbo(
 def evaluate_statistical_suite(
     returns: Sequence[float],
     *,
-    n_trials: int = 1,
+    n_trials: Optional[int] = None,
     trial_p_values: Optional[Sequence[float]] = None,
     observed_trial_index: int = 0,
     block_length: int = 20,
@@ -433,11 +433,43 @@ def evaluate_statistical_suite(
     purge_bars: int = 0,
     embargo_bars: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Run HAC, Moving Block Bootstrap, real-vector BH FDR, DSR, and bidirectional-purge CSCV PBO."""
+    """Run HAC, Moving Block Bootstrap, real-vector BH FDR, DSR, and bidirectional-purge CSCV PBO.
+
+    Fail-closed contract:
+      - If both n_trials and trial_p_values are provided, n_trials MUST equal len(trial_p_values).
+      - observed_trial_index MUST be within [0, len(trial_p_values)).
+      - When n_trials > 1 and trial_p_values is missing, FDR is NOT fabricated and
+        multiple_testing_verified is strictly False.
+    """
+    if n_trials is not None:
+        if isinstance(n_trials, bool) or not isinstance(n_trials, int) or n_trials < 1:
+            raise ValueError(f"n_trials must be a positive integer, got {n_trials!r}")
+
+    validated_ps: Optional[List[float]] = None
+    if trial_p_values is not None:
+        if len(trial_p_values) == 0:
+            raise ValueError("trial_p_values must not be empty when provided")
+        validated_ps = []
+        for idx, pv in enumerate(trial_p_values):
+            val = float(pv)
+            if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+                raise ValueError(f"trial_p_values[{idx}] out of [0, 1] range: {pv}")
+            validated_ps.append(val)
+        if not (0 <= observed_trial_index < len(validated_ps)):
+            raise ValueError(
+                f"observed_trial_index ({observed_trial_index}) out of bounds for {len(validated_ps)} trial_p_values"
+            )
+        if n_trials is not None and n_trials != len(validated_ps):
+            raise ValueError(
+                f"TRIAL_COUNT_MISMATCH: n_trials ({n_trials}) != len(trial_p_values) ({len(validated_ps)})"
+            )
+        eff_trials = len(validated_ps)
+    else:
+        eff_trials = n_trials if n_trials is not None else 1
+
     hac = compute_newey_west_hac(returns)
     boot = compute_moving_block_bootstrap(returns, block_length=block_length, n_boot=n_boot, seed=seed)
     _, _, skew, kurt = _sample_moments(returns)
-    eff_trials = max(int(n_trials), len(trial_p_values) if trial_p_values is not None else 0, 1)
     dsr = compute_deflated_sharpe_ratio(
         observed_sharpe_annual=hac.get("sharpe_annualized", 0.0) if hac.get("status") == "OK" else 0.0,
         n_obs=len(returns),
@@ -451,29 +483,30 @@ def evaluate_statistical_suite(
     fdr_status: str
     fdr_p_values: Optional[List[float]] = None
     fdr_adjusted_p_value: Optional[float] = None
-    if trial_p_values is not None:
-        if len(trial_p_values) == 0:
-            raise ValueError("trial_p_values must not be empty when provided")
-        validated_ps: List[float] = []
-        for idx, pv in enumerate(trial_p_values):
-            val = float(pv)
-            if not math.isfinite(val) or not (0.0 <= val <= 1.0):
-                raise ValueError(f"trial_p_values[{idx}] out of [0, 1] range: {pv}")
-            validated_ps.append(val)
-        if not (0 <= observed_trial_index < len(validated_ps)):
-            raise ValueError(
-                f"observed_trial_index ({observed_trial_index}) out of bounds for {len(validated_ps)} trial_p_values"
-            )
+    multiple_testing_verified = False
+    dsr_reliability_status = "UNVERIFIED_MISSING_TRIAL_P_VALUES"
+
+    if validated_ps is not None:
         fdr_p_values = compute_fdr_bh(validated_ps)
         fdr_adjusted_p_value = fdr_p_values[observed_trial_index]
         fdr_status = "COMPUTED_FROM_TRIAL_P_VALUES"
+        multiple_testing_verified = True
+        dsr_reliability_status = "TRIAL_COUNT_CONSISTENT"
     elif eff_trials == 1 and p_raw is not None:
         fdr_p_values = [round(float(p_raw), 6)]
         fdr_adjusted_p_value = fdr_p_values[0]
         fdr_status = "SINGLE_TRIAL_UNADJUSTED"
+        multiple_testing_verified = True
+        dsr_reliability_status = "SINGLE_TRIAL_DIAGNOSTIC"
     else:
         # Never duplicate [p_raw] * n_trials (that produces a mathematical no-op under BH FDR).
         fdr_status = "NOT_COMPUTED_MISSING_TRIAL_P_VALUES"
+        multiple_testing_verified = False
+        dsr_reliability_status = "UNVERIFIED_MISSING_TRIAL_P_VALUES"
+
+    dsr_out = dict(dsr)
+    dsr_out["reliability_status"] = dsr_reliability_status
+    dsr_out["multiple_testing_verified"] = multiple_testing_verified
 
     pbo = (
         compute_cscv_pbo(
@@ -487,13 +520,16 @@ def evaluate_statistical_suite(
         else {"status": "NOT_COMPUTED_SINGLE_STRATEGY", "pbo": None, "passes_pbo_lt_050": None}
     )
     return {
+        "trial_count_used": eff_trials,
+        "trial_count_consistent": True,
+        "multiple_testing_verified": multiple_testing_verified,
         "newey_west_hac": hac,
         "block_bootstrap": boot,
         "fdr_status": fdr_status,
         "fdr_p_values": fdr_p_values,
         "fdr_adjusted_p_value": fdr_adjusted_p_value,
         "passes_permutation_p_lt_005": (fdr_adjusted_p_value < 0.05) if fdr_adjusted_p_value is not None else None,
-        "dsr": dsr,
+        "dsr": dsr_out,
         "pbo": pbo,
         "odr_11_status": "OWNER_DECISION_REQUIRED",
     }

@@ -187,11 +187,12 @@ class EvaluationAndPaperService:
         *,
         label_horizon_bars: int = 1,
         embargo_bars: Optional[int] = None,
-        n_trials: int = 1,
+        n_trials: Optional[int] = None,
         trial_p_values: Optional[Sequence[float]] = None,
         observed_trial_index: int = 0,
         bootstrap_n: int = 2000,
         universe_status: str = "LIMITED_DATA",
+        survivorship_evidence: Optional[Dict[str, Any]] = None,
         strict_pit: bool = False,
     ) -> Dict[str, Any]:
         from backend.app.validation.walk_forward import (
@@ -210,6 +211,7 @@ class EvaluationAndPaperService:
             observations,
             strategy_factory=None,
             universe_status=universe_status,
+            survivorship_evidence=survivorship_evidence,
             n_trials=n_trials,
             trial_p_values=trial_p_values,
             observed_trial_index=observed_trial_index,

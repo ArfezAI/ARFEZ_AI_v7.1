@@ -74,6 +74,116 @@ def resolve_universe_members_pit(
     return active, "SURVIVORSHIP_FREE"
 
 
+def verify_survivorship_evidence(
+    *,
+    universe_status: str,
+    survivorship_evidence: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Verify survivorship-free claim using traceable evidence — never trust bare strings.
+
+    Returns a structured audit dict with `verified: bool`, `status: str`, and `missing_requirements`.
+    """
+    req_status = str(universe_status or "LIMITED_DATA").strip().upper()
+    if req_status != "SURVIVORSHIP_FREE":
+        return {
+            "verified": False,
+            "requested_status": req_status,
+            "status": "LIMITED_DATA" if req_status == "LIMITED_DATA" else "NOT_VERIFIED",
+            "source": None,
+            "index_code": None,
+            "date_range": None,
+            "membership_row_count": 0,
+            "delisting_coverage_verified": False,
+            "corporate_actions_verified": False,
+            "provider_verification_status": "NOT_PROVIDED",
+            "dataset_sha256": None,
+            "missing_requirements": ["universe_status_not_survivorship_free"],
+        }
+
+    if not isinstance(survivorship_evidence, dict) or not survivorship_evidence:
+        return {
+            "verified": False,
+            "requested_status": req_status,
+            "status": "NOT_VERIFIED_STRING_CLAIM_ONLY",
+            "source": None,
+            "index_code": None,
+            "date_range": None,
+            "membership_row_count": 0,
+            "delisting_coverage_verified": False,
+            "corporate_actions_verified": False,
+            "provider_verification_status": "DATA_UNAVAILABLE",
+            "dataset_sha256": None,
+            "missing_requirements": ["survivorship_evidence_missing"],
+        }
+
+    missing: List[str] = []
+    ev_status = str(survivorship_evidence.get("universe_status") or "").strip().upper()
+    if ev_status != "SURVIVORSHIP_FREE":
+        missing.append("evidence_universe_status_not_survivorship_free")
+
+    index_code = str(survivorship_evidence.get("index_code") or "").strip().upper() or None
+    if not index_code:
+        missing.append("index_code_missing")
+
+    source = str(survivorship_evidence.get("source") or "").strip() or None
+    if not source or source.upper() in ("CALLER_CLAIM", "UNVERIFIED", "UNKNOWN", "NONE", "FAKE"):
+        missing.append("verified_source_missing")
+
+    date_range = survivorship_evidence.get("date_range")
+    asof_date = str(survivorship_evidence.get("asof_date") or "").strip() or None
+    has_valid_date = (
+        (isinstance(date_range, (list, tuple)) and len(date_range) == 2 and all(bool(str(x).strip()) for x in date_range))
+        or bool(asof_date)
+    )
+    if not has_valid_date:
+        missing.append("date_scope_missing")
+
+    raw_mcount = survivorship_evidence.get("membership_row_count")
+    mcount = int(raw_mcount) if (isinstance(raw_mcount, int) and not isinstance(raw_mcount, bool)) else 0
+    if mcount <= 0:
+        missing.append("membership_row_count_must_be_positive")
+
+    delist_ok = survivorship_evidence.get("delisting_coverage_verified") is True
+    if not delist_ok:
+        missing.append("delisting_coverage_not_verified")
+
+    ca_ok = survivorship_evidence.get("corporate_actions_verified") is True
+    if not ca_ok:
+        missing.append("corporate_actions_not_verified")
+
+    prov_status = str(survivorship_evidence.get("provider_verification_status") or "NOT_VERIFIED").strip().upper()
+    if prov_status != "VERIFIED":
+        missing.append(f"provider_verification_status:{prov_status}")
+
+    sha = str(survivorship_evidence.get("dataset_sha256") or "").strip().lower() or None
+    is_valid_sha = bool(sha) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)
+    if not is_valid_sha:
+        missing.append("valid_dataset_sha256_missing")
+
+    verified = len(missing) == 0
+    if verified:
+        final_status = "VERIFIED_SURVIVORSHIP_FREE"
+    elif prov_status in ("DATA_UNAVAILABLE", "LICENSE_BLOCKED"):
+        final_status = prov_status
+    else:
+        final_status = "NOT_VERIFIED"
+
+    return {
+        "verified": verified,
+        "requested_status": req_status,
+        "status": final_status,
+        "source": source,
+        "index_code": index_code,
+        "date_range": list(date_range) if isinstance(date_range, (list, tuple)) else ([asof_date, asof_date] if asof_date else None),
+        "membership_row_count": mcount,
+        "delisting_coverage_verified": delist_ok,
+        "corporate_actions_verified": ca_ok,
+        "provider_verification_status": prov_status,
+        "dataset_sha256": sha,
+        "missing_requirements": missing,
+    }
+
+
 class PitDatasetBuilder:
     """Builds immutable, SHA-256-fingerprinted datasets enforcing feature_max_available_at <= decision_time."""
 
@@ -83,6 +193,10 @@ class PitDatasetBuilder:
         *,
         index_code: str = "SP500",
         membership_rows: Sequence[Dict[str, Any]] = (),
+        corporate_action_rows: Sequence[Dict[str, Any]] = (),
+        source: str = "LOCAL_UNVERIFIED_INPUT",
+        provider_verification_status: str = "NOT_VERIFIED",
+        delisting_coverage_verified: bool = False,
         decision_time_fn: Optional[Callable[[str], datetime]] = None,
         require_retrieved_at: bool = True,
         fail_on_future_leak: bool = True,
@@ -156,6 +270,7 @@ class PitDatasetBuilder:
                 revisions_seen.append((sec_id, d_str, int(row["revision_no"])))
 
         final_rows.sort(key=lambda r: (str(r.get("asof_date")), str(r.get("security_id") or r.get("symbol"))))
+        scoped_members = [r for r in membership_rows if str(r.get("index_code", "")).upper() == index_code.upper()]
         overall_universe_status = (
             "SURVIVORSHIP_FREE"
             if universe_statuses == {"SURVIVORSHIP_FREE"}
@@ -163,7 +278,13 @@ class PitDatasetBuilder:
         )
         manifest_body: Dict[str, Any] = {
             "index_code": index_code.upper(),
+            "source": str(source).strip(),
+            "provider_verification_status": str(provider_verification_status).strip().upper(),
             "universe_status": overall_universe_status,
+            "membership_row_count": len(scoped_members),
+            "corporate_action_row_count": len(corporate_action_rows),
+            "corporate_actions_verified": len(corporate_action_rows) > 0 and str(provider_verification_status).upper() == "VERIFIED",
+            "delisting_coverage_verified": bool(delisting_coverage_verified) and str(provider_verification_status).upper() == "VERIFIED",
             "date_range": [dates[0], dates[-1]],
             "row_count": len(final_rows),
             "pit_max_lag_sec": round(max_lag_sec, 3),

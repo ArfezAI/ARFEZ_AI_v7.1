@@ -384,10 +384,12 @@ class ArfezStage1Service:
         horizon = int(payload.get("label_horizon_bars", 1))
         embargo_raw = payload.get("embargo_bars")
         embargo = int(embargo_raw) if embargo_raw is not None else None
-        n_trials = int(payload.get("n_trials", 1))
+        n_trials_raw = payload.get("n_trials")
+        n_trials = int(n_trials_raw) if n_trials_raw is not None else None
         trial_p_vals = payload.get("trial_p_values")
         obs_trial_idx = int(payload.get("observed_trial_index", 0))
         u_status = str(payload.get("universe_status", "LIMITED_DATA"))
+        surv_ev = payload.get("survivorship_evidence")
         strict_pit = bool(payload.get("strict_pit", False))
         return self._require_evaluation().run_walk_forward(
             obs,
@@ -399,6 +401,7 @@ class ArfezStage1Service:
             trial_p_values=trial_p_vals,
             observed_trial_index=obs_trial_idx,
             universe_status=u_status,
+            survivorship_evidence=surv_ev,
             strict_pit=strict_pit,
         )
 
