@@ -1,8 +1,10 @@
-"""ARFEZ AI v7.1 — Persistent Job Worker with Atomic Centralized HALT Gate (Round 4 P0-4).
+"""ARFEZ AI v7.1 — Persistent Job Worker with Atomic Centralized HALT Gate (Round 4.2 P0-2).
 
 Supports PG FOR UPDATE SKIP LOCKED + SQLite dev, exponential retry/backoff, DEAD_LETTER.
 Enforces:
-  - Atomic HALT gate check inside claim SQL (multiple workers cannot race past DEGRADED_HALT).
+  - Atomic HALT gate check inside claim SQL (SELECT + UPDATE NOT EXISTS).
+  - Pre-handler HALT re-check: if HALT triggers after claim, marks ABORTED_BY_HALT and skips handler.
+  - Atomic conditional _finish_success(): never marks SUCCEEDED once global HALT is active; records ABORTED_BY_HALT.
   - Handler JSON returning DEGRADED_HALT/HALT/HALTED/CRITICAL_FAILURE is NEVER marked SUCCEEDED;
     it persists global DEGRADED_HALT and marks the job FAILED.
   - WATCHDOG_INTEGRITY_CHECK exception persists global DEGRADED_HALT fail-closed and marks FAILED.
@@ -112,9 +114,15 @@ class JobWorker:
                         UPDATE job_runs
                         SET status = 'RUNNING', attempts = %s, started_at_utc = %s, worker_id = %s
                         WHERE job_run_id = %s
+                          AND status = 'PENDING'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM ops_halt_state WHERE gate_id = 'GLOBAL' AND halted = TRUE
+                          )
                         """,
                         (new_attempts, now, self._worker_id, row[0]),
                     )
+                    if cur.rowcount != 1:
+                        return None
                     payload = json.loads(row[6]) if isinstance(row[6], str) else (row[6] or {})
                     return {
                         "job_run_id": row[0],
@@ -148,7 +156,11 @@ class JobWorker:
                 """
                 UPDATE job_runs
                 SET status = 'RUNNING', attempts = ?, started_at_utc = ?, worker_id = ?
-                WHERE job_run_id = ? AND status = 'PENDING'
+                WHERE job_run_id = ?
+                  AND status = 'PENDING'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM ops_halt_state WHERE gate_id = 'GLOBAL' AND halted = 1
+                  )
                 """,
                 (new_attempts, now.isoformat(), self._worker_id, row[0]),
             )
@@ -164,7 +176,8 @@ class JobWorker:
                 "payload": json.loads(row[6] or "{}"),
             }
 
-    def _finish_success(self, job_run_id: str, result: Dict[str, Any], now: datetime) -> None:
+    def _finish_success(self, job_run_id: str, result: Dict[str, Any], now: datetime) -> bool:
+        """Atomically transition RUNNING -> SUCCEEDED only if global HALT gate is NOT active."""
         res_str = json.dumps(result, sort_keys=True, default=str)
         if self._backend == "postgres":
             with self._adapter.transaction() as conn:
@@ -174,18 +187,65 @@ class JobWorker:
                         UPDATE job_runs
                         SET status = 'SUCCEEDED', finished_at_utc = %s, result_json = %s::jsonb, last_error = NULL
                         WHERE job_run_id = %s
+                          AND status = 'RUNNING'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM ops_halt_state WHERE gate_id = 'GLOBAL' AND halted = TRUE
+                          )
                         """,
                         (now, res_str, job_run_id),
+                    )
+                    return cur.rowcount == 1
+        with self._adapter.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE job_runs
+                SET status = 'SUCCEEDED', finished_at_utc = ?, result_json = ?, last_error = NULL
+                WHERE job_run_id = ?
+                  AND status = 'RUNNING'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM ops_halt_state WHERE gate_id = 'GLOBAL' AND halted = 1
+                  )
+                """,
+                (now.isoformat(), res_str, job_run_id),
+            )
+            return cur.rowcount == 1
+
+    def _finish_aborted_by_halt(
+        self,
+        job_run_id: str,
+        err_msg: str,
+        result: Optional[Dict[str, Any]],
+        now: datetime,
+    ) -> None:
+        """Record a job interrupted by global DEGRADED_HALT strictly as ABORTED_BY_HALT (never SUCCEEDED)."""
+        res_str = json.dumps(result, sort_keys=True, default=str) if result is not None else None
+        safe_err = err_msg[:1000]
+        if self._backend == "postgres":
+            with self._adapter.transaction() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE job_runs
+                        SET status = 'ABORTED_BY_HALT',
+                            finished_at_utc = COALESCE(finished_at_utc, %s),
+                            result_json = COALESCE(%s::jsonb, result_json),
+                            last_error = COALESCE(last_error, %s)
+                        WHERE job_run_id = %s AND status IN ('RUNNING', 'ABORTED_BY_HALT')
+                        """,
+                        (now, res_str, safe_err, job_run_id),
                     )
             return
         with self._adapter.transaction() as conn:
             conn.execute(
                 """
                 UPDATE job_runs
-                SET status = 'SUCCEEDED', finished_at_utc = ?, result_json = ?, last_error = NULL
-                WHERE job_run_id = ?
+                SET status = 'ABORTED_BY_HALT',
+                    finished_at_utc = COALESCE(finished_at_utc, ?),
+                    result_json = COALESCE(?, result_json),
+                    last_error = COALESCE(last_error, ?)
+                WHERE job_run_id = ? AND status IN ('RUNNING', 'ABORTED_BY_HALT')
                 """,
-                (now.isoformat(), res_str, job_run_id),
+                (now.isoformat(), res_str, safe_err, job_run_id),
             )
 
     def _finish_halted(self, job_run_id: str, err_msg: str, result: Optional[Dict[str, Any]], now: datetime) -> None:
@@ -294,6 +354,30 @@ class JobWorker:
                 "error": f"No handler registered for job_type={job['job_type']}",
             }
 
+        # Round 4.2 P0-2: Re-check global HALT immediately before invoking handler
+        pre_handler_halt = get_ops_halt_state(self._adapter)
+        if pre_handler_halt.get("halted"):
+            halt_reason = pre_handler_halt.get("reason")
+            self._finish_aborted_by_halt(
+                job["job_run_id"],
+                f"ABORTED_BY_HALT:{halt_reason}",
+                None,
+                now,
+            )
+            return {
+                "status": "ABORTED_BY_HALT",
+                "db_status": "ABORTED_BY_HALT",
+                "halted": True,
+                "handler_executed": False,
+                "halt_reason": halt_reason,
+                "halt_source": pre_handler_halt.get("source"),
+                "job_run_id": job["job_run_id"],
+                "job_key": job["job_key"],
+                "job_type": job["job_type"],
+                "attempts": job["attempts"],
+                "worker_id": self._worker_id,
+            }
+
         try:
             result = handler(job["payload"])
             # CRITICAL: Handler returning DEGRADED_HALT/HALT in JSON MUST NEVER be marked SUCCEEDED.
@@ -321,9 +405,31 @@ class JobWorker:
                     "result": result,
                 }
 
-            self._finish_success(job["job_run_id"], result, now)
+            committed = self._finish_success(job["job_run_id"], result, now)
+            if not committed:
+                post_halt = get_ops_halt_state(self._adapter)
+                halt_reason = post_halt.get("reason") or "MID_HANDLER_HALT"
+                self._finish_aborted_by_halt(
+                    job["job_run_id"],
+                    f"ABORTED_BY_HALT:{halt_reason}",
+                    result if isinstance(result, dict) else None,
+                    now,
+                )
+                return {
+                    "status": "ABORTED_BY_HALT",
+                    "db_status": "ABORTED_BY_HALT",
+                    "halted": True,
+                    "handler_executed": True,
+                    "halt_reason": halt_reason,
+                    "job_run_id": job["job_run_id"],
+                    "job_key": job["job_key"],
+                    "job_type": job["job_type"],
+                    "attempts": job["attempts"],
+                    "result": result,
+                }
             return {
                 "status": "SUCCEEDED",
+                "handler_executed": True,
                 "job_run_id": job["job_run_id"],
                 "job_key": job["job_key"],
                 "job_type": job["job_type"],
@@ -348,6 +454,27 @@ class JobWorker:
                     "db_status": "FAILED",
                     "halted": True,
                     "halt_persisted": True,
+                    "halt_reason": halt_reason,
+                    "job_run_id": job["job_run_id"],
+                    "job_key": job["job_key"],
+                    "job_type": job["job_type"],
+                    "attempts": job["attempts"],
+                    "error": err_text,
+                }
+            concurrent_halt = get_ops_halt_state(self._adapter)
+            if concurrent_halt.get("halted"):
+                halt_reason = concurrent_halt.get("reason") or err_text
+                self._finish_aborted_by_halt(
+                    job["job_run_id"],
+                    f"ABORTED_BY_HALT:{halt_reason}",
+                    None,
+                    now,
+                )
+                return {
+                    "status": "ABORTED_BY_HALT",
+                    "db_status": "ABORTED_BY_HALT",
+                    "halted": True,
+                    "handler_executed": True,
                     "halt_reason": halt_reason,
                     "job_run_id": job["job_run_id"],
                     "job_key": job["job_key"],

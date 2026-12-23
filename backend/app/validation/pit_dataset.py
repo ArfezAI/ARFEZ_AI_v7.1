@@ -8,11 +8,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
+import os
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from types import MappingProxyType
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _ARFEZ_ROOT = str(Path(__file__).resolve().parents[3] / "arfez_repo")
 if _ARFEZ_ROOT not in sys.path:
@@ -26,12 +29,71 @@ from backend.app.validation.pit_contract_checks import (
     validate_pit_bar_invariants,
 )
 
-# Authoritative registry of external providers whose survivorship-free attestations
-# can be cryptographically verified. Intentionally EMPTY until real signed external
-# provider keys are provisioned in a secret store.
-TRUSTED_SURVIVORSHIP_PROVIDERS: Dict[str, str] = {}
+# Immutable authoritative registry view (empty at module load; mutation raises TypeError).
+# Real secrets are loaded exclusively from server environment ARFEZ_SURVIVORSHIP_PROVIDER_SECRETS_JSON.
+TRUSTED_SURVIVORSHIP_PROVIDERS: Mapping[str, str] = MappingProxyType({})
+SURVIVORSHIP_SECRETS_ENV_VAR = "ARFEZ_SURVIVORSHIP_PROVIDER_SECRETS_JSON"
 
 _DISALLOWED_SOURCE_TOKENS = frozenset({"CALLER_CLAIM", "UNVERIFIED", "UNKNOWN", "NONE", "FAKE", "LOCAL_UNVERIFIED_INPUT"})
+_RESTRICTED_ENVS = frozenset({"production", "prod", "shadow", "staging"})
+
+
+def load_trusted_survivorship_providers() -> Mapping[str, str]:
+    """Load survivorship provider HMAC secrets strictly from server environment.
+
+    Never embeds hardcoded secrets. Fails closed (empty immutable mapping) when unset or malformed.
+    """
+    raw = os.environ.get(SURVIVORSHIP_SECRETS_ENV_VAR, "").strip()
+    if not raw:
+        return MappingProxyType({})
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return MappingProxyType({})
+    if not isinstance(parsed, dict):
+        return MappingProxyType({})
+    cleaned: Dict[str, str] = {}
+    for k, v in parsed.items():
+        key = str(k or "").strip().upper()
+        val = str(v).strip() if isinstance(v, str) else ""
+        if key and key not in _DISALLOWED_SOURCE_TOKENS and len(val) >= 16:
+            cleaned[key] = val
+    return MappingProxyType(cleaned)
+
+
+def _resolve_provider_registry(
+    trusted_provider_registry: Optional[Mapping[str, str]],
+    *,
+    allow_test_registry: bool = False,
+) -> Mapping[str, str]:
+    env_mode = os.environ.get("ARFEZ_ENV", os.environ.get("APP_ENV", "development")).strip().lower()
+    if trusted_provider_registry is not None:
+        if env_mode in _RESTRICTED_ENVS or allow_test_registry is not True:
+            raise PermissionError(
+                "CALLER_REGISTRY_INJECTION_FORBIDDEN: caller-supplied trusted_provider_registry "
+                "is blocked unless allow_test_registry=True outside production/shadow/staging"
+            )
+        return MappingProxyType(
+            {
+                str(k).strip().upper(): str(v).strip()
+                for k, v in trusted_provider_registry.items()
+                if k and isinstance(v, str) and v.strip()
+            }
+        )
+    return load_trusted_survivorship_providers()
+
+
+def _is_valid_iso_date(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    s = val.strip()[:10]
+    if len(s) != 10:
+        return False
+    try:
+        datetime.strptime(s, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
 
 
 def _sha256_canonical(obj: Any) -> str:
@@ -75,9 +137,12 @@ def sign_survivorship_attestation(
     delisting_coverage_verified: bool,
     dataset_sha256: str,
     signing_secret: str,
+    membership_rows_sha256: Optional[str] = None,
+    delisting_rows_sha256: Optional[str] = None,
+    corporate_action_rows_sha256: Optional[str] = None,
 ) -> str:
-    """Compute HMAC-SHA256 attestation signature over canonical survivorship manifest fields."""
-    payload = {
+    """Compute HMAC-SHA256 attestation signature over canonical survivorship manifest & table hashes."""
+    payload: Dict[str, Any] = {
         "source": str(source).strip().upper(),
         "index_code": str(index_code).strip().upper(),
         "date_range": [str(date_range[0]).strip(), str(date_range[1]).strip()],
@@ -86,6 +151,12 @@ def sign_survivorship_attestation(
         "delisting_coverage_verified": bool(delisting_coverage_verified),
         "dataset_sha256": str(dataset_sha256).strip().lower(),
     }
+    if membership_rows_sha256 is not None:
+        payload["membership_rows_sha256"] = str(membership_rows_sha256).strip().lower()
+    if delisting_rows_sha256 is not None:
+        payload["delisting_rows_sha256"] = str(delisting_rows_sha256).strip().lower()
+    if corporate_action_rows_sha256 is not None:
+        payload["corporate_action_rows_sha256"] = str(corporate_action_rows_sha256).strip().lower()
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hmac.new(signing_secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
 
@@ -151,19 +222,25 @@ def verify_survivorship_evidence(
     survivorship_evidence: Optional[Dict[str, Any]] = None,
     dataset_rows: Optional[Sequence[Dict[str, Any]]] = None,
     membership_rows: Optional[Sequence[Dict[str, Any]]] = None,
+    delisting_rows: Optional[Sequence[Dict[str, Any]]] = None,
+    corporate_action_rows: Optional[Sequence[Dict[str, Any]]] = None,
     actual_date_range: Optional[Sequence[str]] = None,
-    trusted_provider_registry: Optional[Dict[str, str]] = None,
+    trusted_provider_registry: Optional[Mapping[str, str]] = None,
+    allow_test_registry: bool = False,
 ) -> Dict[str, Any]:
-    """Verify survivorship-free claim via canonical SHA-256 recomputation, date match & signed provider attestation.
+    """Verify survivorship-free claim via row-by-row table checks, canonical SHA-256 & server-loaded HMAC.
 
     Fail-closed guarantees:
       - Bare string 'SURVIVORSHIP_FREE' without evidence is rejected.
+      - Caller-injected trusted_provider_registry is rejected unless allow_test_registry=True outside prod/shadow.
       - Caller-supplied provider_verification_status='VERIFIED' is NEVER trusted alone.
       - dataset_sha256 MUST match recomputed SHA-256 of dataset_rows (and degenerate hashes rejected).
       - Manifest date_range MUST match actual dataset date range.
-      - Provider MUST exist in trusted_provider_registry and carry a valid HMAC-SHA256 attestation signature.
-      - Membership, corporate actions, and delisting coverage MUST be verifiable.
+      - membership_rows, delisting_rows, and corporate_action_rows MUST be present, valid row-by-row,
+        scoped to date_range, and bound into the HMAC attestation signature.
     """
+    # Always enforce registry injection policy immediately (even before checking universe_status)
+    registry = _resolve_provider_registry(trusted_provider_registry, allow_test_registry=allow_test_registry)
     req_status = str(universe_status or "LIMITED_DATA").strip().upper()
     if req_status != "SURVIVORSHIP_FREE":
         return {
@@ -248,15 +325,45 @@ def verify_survivorship_evidence(
     else:
         date_range_verified = True
 
-    # 2. Membership, corporate actions & delisting coverage checks
+    # 2. Row-by-row membership, delisting & corporate action coverage validation
     raw_mcount = survivorship_evidence.get("membership_row_count")
     mcount = int(raw_mcount) if (isinstance(raw_mcount, int) and not isinstance(raw_mcount, bool)) else 0
+    membership_rows_sha: Optional[str] = None
+    membership_rows_verified = False
     if mcount <= 0:
         missing.append("membership_row_count_must_be_positive")
-    elif membership_rows is not None and index_code is not None:
+    if membership_rows is None or len(membership_rows) == 0:
+        missing.append("membership_rows_required_for_verification")
+    elif index_code is not None:
         scoped_actual = [r for r in membership_rows if str(r.get("index_code", "")).upper() == index_code]
-        if len(scoped_actual) != mcount:
+        if len(scoped_actual) == 0:
+            missing.append("membership_rows_for_index_missing")
+        elif mcount > 0 and len(scoped_actual) != mcount:
             missing.append(f"membership_row_count_mismatch:manifest={mcount}:actual={len(scoped_actual)}")
+        else:
+            mem_ok = True
+            any_in_range = False
+            for idx, mr in enumerate(scoped_actual):
+                ent = str(mr.get("security_id") or mr.get("symbol") or "").strip()
+                eff_from = str(mr.get("effective_from") or "").strip()[:10]
+                eff_to_raw = mr.get("effective_to")
+                eff_to = str(eff_to_raw).strip()[:10] if eff_to_raw not in (None, "") else None
+                if not ent or not _is_valid_iso_date(eff_from) or (eff_to is not None and (not _is_valid_iso_date(eff_to) or eff_to < eff_from)):
+                    missing.append(f"membership_row_invalid:{idx}")
+                    mem_ok = False
+                elif ev_date_range is not None:
+                    if eff_from <= ev_date_range[1] and (eff_to is None or eff_to >= ev_date_range[0]):
+                        any_in_range = True
+            if mem_ok and ev_date_range is not None and not any_in_range:
+                missing.append("membership_rows_outside_date_range")
+                mem_ok = False
+            if mem_ok:
+                membership_rows_verified = True
+                canonical_mem = sorted(
+                    (dict(r) for r in scoped_actual),
+                    key=lambda r: (str(r.get("security_id") or r.get("symbol") or ""), str(r.get("effective_from") or "")),
+                )
+                membership_rows_sha = _sha256_canonical(canonical_mem)
 
     raw_cacount = survivorship_evidence.get("corporate_action_row_count")
     cacount = int(raw_cacount) if (isinstance(raw_cacount, int) and not isinstance(raw_cacount, bool)) else 0
@@ -270,6 +377,65 @@ def verify_survivorship_evidence(
     ca_flag = survivorship_evidence.get("corporate_actions_verified") is True
     if not ca_flag:
         missing.append("corporate_actions_not_verified")
+
+    delisting_rows_sha: Optional[str] = None
+    delisting_rows_verified = False
+    if delisting_rows is None or len(delisting_rows) == 0:
+        missing.append("delisting_rows_required_for_verification")
+    else:
+        dl_ok = True
+        for idx, dr in enumerate(delisting_rows):
+            ent = str(dr.get("security_id") or dr.get("symbol") or "").strip()
+            dl_date = str(dr.get("delisting_date") or "").strip()[:10]
+            ret_raw = dr.get("final_return") if "final_return" in dr else dr.get("settlement_return")
+            ret_ok = (
+                isinstance(ret_raw, (int, float))
+                and not isinstance(ret_raw, bool)
+                and math.isfinite(float(ret_raw))
+            )
+            if not ent or not _is_valid_iso_date(dl_date) or not ret_ok:
+                missing.append(f"delisting_row_invalid:{idx}")
+                dl_ok = False
+            elif ev_date_range is not None and not (ev_date_range[0] <= dl_date <= ev_date_range[1]):
+                missing.append(f"delisting_row_out_of_date_range:{idx}")
+                dl_ok = False
+        if dl_ok:
+            delisting_rows_verified = True
+            canonical_dl = sorted(
+                (dict(r) for r in delisting_rows),
+                key=lambda r: (str(r.get("security_id") or r.get("symbol") or ""), str(r.get("delisting_date") or "")),
+            )
+            delisting_rows_sha = _sha256_canonical(canonical_dl)
+
+    ca_rows_sha: Optional[str] = None
+    ca_rows_verified = False
+    if corporate_action_rows is None or len(corporate_action_rows) == 0:
+        missing.append("corporate_action_rows_required_for_verification")
+    elif cacount > 0 and len(corporate_action_rows) != cacount:
+        missing.append(f"corporate_action_row_count_mismatch:manifest={cacount}:actual={len(corporate_action_rows)}")
+    else:
+        ca_ok = True
+        for idx, cr in enumerate(corporate_action_rows):
+            ent = str(cr.get("security_id") or cr.get("symbol") or "").strip()
+            act_type = str(cr.get("action_type") or "").strip()
+            ex_date = str(cr.get("ex_date") or "").strip()[:10]
+            if not ent or not act_type or not _is_valid_iso_date(ex_date):
+                missing.append(f"corporate_action_row_invalid:{idx}")
+                ca_ok = False
+            elif ev_date_range is not None and not (ev_date_range[0] <= ex_date <= ev_date_range[1]):
+                missing.append(f"corporate_action_row_out_of_date_range:{idx}")
+                ca_ok = False
+        if ca_ok:
+            ca_rows_verified = True
+            canonical_ca = sorted(
+                (dict(r) for r in corporate_action_rows),
+                key=lambda r: (
+                    str(r.get("security_id") or r.get("symbol") or ""),
+                    str(r.get("ex_date") or ""),
+                    str(r.get("action_type") or ""),
+                ),
+            )
+            ca_rows_sha = _sha256_canonical(canonical_ca)
 
     # 3. SHA-256 integrity: MUST reject degenerate hashes and recompute from actual rows
     sha = str(survivorship_evidence.get("dataset_sha256") or "").strip().lower() or None
@@ -300,8 +466,7 @@ def verify_survivorship_evidence(
             else:
                 sha_verified = True
 
-    # 4. Provider trust & cryptographic attestation (NEVER accept bare caller 'VERIFIED')
-    registry = trusted_provider_registry if trusted_provider_registry is not None else TRUSTED_SURVIVORSHIP_PROVIDERS
+    # 4. Provider trust & cryptographic attestation (server env registry + table hashes)
     norm_registry = {k.strip().upper(): v for k, v in registry.items() if v}
     raw_prov_status = str(survivorship_evidence.get("provider_verification_status") or "NOT_VERIFIED").strip().upper()
     signature = str(survivorship_evidence.get("provider_attestation_signature") or "").strip().lower() or None
@@ -311,6 +476,8 @@ def verify_survivorship_evidence(
         missing.append("provider_not_in_trusted_registry")
     elif not signature or not ev_date_range or not index_code or not sha:
         missing.append("provider_attestation_signature_missing")
+    elif not (membership_rows_sha and delisting_rows_sha and ca_rows_sha):
+        missing.append("evidence_table_hashes_incomplete")
     else:
         expected_sig = sign_survivorship_attestation(
             source=source_norm,
@@ -321,6 +488,9 @@ def verify_survivorship_evidence(
             delisting_coverage_verified=delist_flag,
             dataset_sha256=sha,
             signing_secret=norm_registry[source_norm],
+            membership_rows_sha256=membership_rows_sha,
+            delisting_rows_sha256=delisting_rows_sha,
+            corporate_action_rows_sha256=ca_rows_sha,
         )
         if not hmac.compare_digest(signature, expected_sig):
             missing.append("provider_attestation_signature_invalid")
@@ -337,7 +507,15 @@ def verify_survivorship_evidence(
         if raw_prov_status == "VERIFIED" and not provider_sig_verified:
             missing.append("caller_self_attested_verified_rejected")
 
-    verified = len(missing) == 0 and sha_verified and date_range_verified and provider_sig_verified
+    verified = (
+        len(missing) == 0
+        and sha_verified
+        and date_range_verified
+        and provider_sig_verified
+        and membership_rows_verified
+        and delisting_rows_verified
+        and ca_rows_verified
+    )
     if verified:
         final_status = "VERIFIED_SURVIVORSHIP_FREE"
     elif effective_prov_status in ("DATA_UNAVAILABLE", "LICENSE_BLOCKED"):
@@ -354,8 +532,12 @@ def verify_survivorship_evidence(
         "date_range": ev_date_range,
         "membership_row_count": mcount,
         "corporate_action_row_count": cacount,
-        "delisting_coverage_verified": delist_flag and provider_sig_verified,
-        "corporate_actions_verified": ca_flag and provider_sig_verified,
+        "delisting_row_count": len(delisting_rows) if delisting_rows is not None else 0,
+        "membership_rows_verified": membership_rows_verified,
+        "delisting_rows_verified": delisting_rows_verified,
+        "corporate_action_rows_verified": ca_rows_verified,
+        "delisting_coverage_verified": delist_flag and delisting_rows_verified and provider_sig_verified,
+        "corporate_actions_verified": ca_flag and ca_rows_verified and provider_sig_verified,
         "provider_verification_status": effective_prov_status,
         "provider_signature_verified": provider_sig_verified,
         "dataset_sha256": sha,
@@ -380,7 +562,8 @@ class PitDatasetBuilder:
         provider_verification_status: str = "NOT_VERIFIED",
         delisting_coverage_verified: bool = False,
         provider_attestation_signature: Optional[str] = None,
-        trusted_provider_registry: Optional[Dict[str, str]] = None,
+        trusted_provider_registry: Optional[Mapping[str, str]] = None,
+        allow_test_registry: bool = False,
         decision_time_fn: Optional[Callable[[str], datetime]] = None,
         require_retrieved_at: bool = True,
         fail_on_future_leak: bool = True,
@@ -461,8 +644,8 @@ class PitDatasetBuilder:
         )
         rows_sha = _sha256_canonical(final_rows)
 
-        # Never allow caller self-attestation of VERIFIED without trusted registry + valid HMAC signature.
-        registry = trusted_provider_registry if trusted_provider_registry is not None else TRUSTED_SURVIVORSHIP_PROVIDERS
+        # Never allow caller self-attestation of VERIFIED or unapproved registry injection.
+        registry = _resolve_provider_registry(trusted_provider_registry, allow_test_registry=allow_test_registry)
         norm_registry = {k.strip().upper(): v for k, v in registry.items() if v}
         source_clean = str(source).strip()
         source_norm = source_clean.upper()

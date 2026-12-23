@@ -22,6 +22,7 @@ from backend.app.validation.pit_dataset import (
     PitDatasetBuilder,
     compute_dataset_canonical_sha256,
     compute_dataset_date_range,
+    load_trusted_survivorship_providers,
     sign_survivorship_attestation,
     verify_survivorship_evidence,
 )
@@ -44,6 +45,7 @@ from backend.app.validation.strategy_protocol import (
 )
 from backend.app.validation.walk_forward import (
     ALLOWED_PREDICT_FEATURE_FIELDS,
+    ALLOWED_TARGET_FIELDS,
     FORBIDDEN_TARGET_AND_FUTURE_FIELDS,
     PurgedEmbargoSplitter,
     WalkForwardRunner,
@@ -59,12 +61,14 @@ __all__ = [
     "PitDatasetBuilder",
     "compute_dataset_canonical_sha256",
     "compute_dataset_date_range",
+    "load_trusted_survivorship_providers",
     "sign_survivorship_attestation",
     "verify_survivorship_evidence",
     "verify_slice_pit",
     "run_canary_leakage_probe",
     "FoldStrategy",
     "ALLOWED_PREDICT_FEATURE_FIELDS",
+    "ALLOWED_TARGET_FIELDS",
     "FORBIDDEN_TARGET_AND_FUTURE_FIELDS",
     "PurgedEmbargoSplitter",
     "WalkForwardRunner",

@@ -108,9 +108,29 @@ FORBIDDEN_TARGET_AND_FUTURE_FIELDS: frozenset[str] = frozenset(
     }
 )
 
+# Explicit allowlist of valid evaluation target fields (Round 4.2 P0-3).
+# Causal features such as 'close', 'volume', 'arfez_score' and unknown names are strictly rejected.
+ALLOWED_TARGET_FIELDS: frozenset[str] = frozenset(
+    {
+        "raw_return",
+        "total_return",
+        "forward_return",
+        "strategy_return",
+        "label",
+        "y",
+    }
+)
+
 _FORBIDDEN_KEY_PREFIXES = ("label_", "target_", "forward_", "future_", "realized_", "fwd_", "next_")
 _FORBIDDEN_PARAM_NAME_TOKENS = ("hash", "nonce", "fp", "fingerprint", "cutoff", "date", "counter", "uuid", "seed", "token", "timestamp")
 _FORBIDDEN_PRED_OUTPUT_KEYS = frozenset({"net_return", "gross_return", "realized_return", "raw_return", "total_return", "forward_return"})
+
+
+def _validate_target_field(target_field: str) -> str:
+    tf = str(target_field or "").strip()
+    if not tf or tf not in ALLOWED_TARGET_FIELDS:
+        raise LookaheadError(f"INVALID_OR_DISALLOWED_TARGET_FIELD:{tf or '<empty>'}")
+    return tf
 
 
 def _is_forbidden_field(key: str) -> bool:
@@ -157,13 +177,16 @@ def _build_isolated_oos_view(
     *,
     allowlist: frozenset[str],
     target_field: str = "raw_return",
-    reject_unknown_fields: bool = False,
+    reject_unknown_fields: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str], List[str]]:
     """Strictly separate causal OOS feature view from isolated realized evaluation labels.
 
     Returns:
       (oos_features, eval_labels, stripped_forbidden_fields, dropped_unknown_fields)
     """
+    validated_target = _validate_target_field(target_field)
+    effective_allowlist = allowlist - {validated_target}
+
     oos_features: List[Dict[str, Any]] = []
     eval_labels: List[Dict[str, Any]] = []
     stripped_forbidden: Set[str] = set()
@@ -172,10 +195,10 @@ def _build_isolated_oos_view(
     for r in test_rows:
         feat: Dict[str, Any] = {}
         for k, v in r.items():
-            if _is_forbidden_field(k):
+            if k == validated_target or _is_forbidden_field(k):
                 stripped_forbidden.add(str(k))
                 continue
-            if k not in allowlist:
+            if k not in effective_allowlist:
                 dropped_unknown.add(str(k))
                 if reject_unknown_fields:
                     raise LookaheadError(f"UNKNOWN_OOS_FIELD_REJECTED:{k}")
@@ -188,19 +211,15 @@ def _build_isolated_oos_view(
                 continue
             feat[k] = v
 
-        # Isolate realized return for runner-side post-prediction evaluation ONLY.
-        raw_target = r.get(target_field)
-        if raw_target is None:
-            for alt in ("raw_return", "total_return", "strategy_return"):
-                if r.get(alt) is not None:
-                    raw_target = r.get(alt)
-                    break
+        # Isolate realized target strictly for runner-side post-prediction evaluation.
+        raw_target = r.get(validated_target)
         realized_ret = float(raw_target) if raw_target is not None else 0.0
         oos_features.append(feat)
         eval_labels.append(
             {
                 "date": _row_date(r),
                 "entity": _row_entity_key(r),
+                "target_field": validated_target,
                 "realized_return": realized_ret,
                 "has_realized_return": raw_target is not None,
             }
@@ -562,12 +581,15 @@ class WalkForwardRunner:
         *,
         strategy_factory: Optional[Callable[[], FoldStrategy]] = None,
         feature_fields: Optional[Sequence[str]] = None,
-        reject_unknown_oos_fields: bool = False,
+        reject_unknown_oos_fields: bool = True,
         target_field: str = "raw_return",
         universe_status: str = "LIMITED_DATA",
         survivorship_evidence: Optional[Dict[str, Any]] = None,
         membership_rows: Optional[Sequence[Dict[str, Any]]] = None,
+        delisting_rows: Optional[Sequence[Dict[str, Any]]] = None,
+        corporate_action_rows: Optional[Sequence[Dict[str, Any]]] = None,
         trusted_provider_registry: Optional[Dict[str, str]] = None,
+        allow_test_registry: bool = False,
         spy_returns: Optional[Sequence[Dict[str, Any]]] = None,
         universe_bars_by_date: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         n_trials: Optional[int] = None,
@@ -587,7 +609,8 @@ class WalkForwardRunner:
         if not precomputed_mode and strategy_factory is None:
             raise ValueError("strategy_factory is required unless precomputed_mode=True")
 
-        allowlist = _resolve_feature_allowlist(feature_fields)
+        validated_target_field = _validate_target_field(target_field)
+        allowlist = _resolve_feature_allowlist(feature_fields) - {validated_target_field}
 
         # Chronological strict check: valid non-empty dates & zero duplicate (date, entity) keys
         seen_keys: Set[Tuple[str, str]] = set()
@@ -706,7 +729,7 @@ class WalkForwardRunner:
                 oos_features, eval_labels, oos_stripped, oos_dropped = _build_isolated_oos_view(
                     test_rows,
                     allowlist=allowlist,
-                    target_field=target_field,
+                    target_field=validated_target_field,
                     reject_unknown_fields=reject_unknown_oos_fields,
                 )
                 stripped_forbidden_all.update(oos_stripped)
@@ -958,8 +981,11 @@ class WalkForwardRunner:
             survivorship_evidence=survivorship_evidence,
             dataset_rows=ordered,
             membership_rows=membership_rows,
+            delisting_rows=delisting_rows,
+            corporate_action_rows=corporate_action_rows,
             actual_date_range=actual_range,
             trusted_provider_registry=trusted_provider_registry,
+            allow_test_registry=allow_test_registry,
         )
         audit = compute_lookahead_audit(
             pit_check_passed=pit_all_passed,

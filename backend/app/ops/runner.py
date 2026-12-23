@@ -102,11 +102,15 @@ def main() -> int:
                 break
             scheduler.enqueue_due_jobs()
             outcome = worker.run_once()
-            if outcome.get("status") == "HALTED":
+            if outcome.get("status") in ("HALTED", "ABORTED_BY_HALT"):
                 worker.emit_heartbeat(
                     "arfez-worker",
                     status="DEGRADED_HALT",
-                    details={"reason": outcome.get("halt_reason"), "database_backend": adapter.backend},
+                    details={
+                        "reason": outcome.get("halt_reason"),
+                        "outcome_status": outcome.get("status"),
+                        "database_backend": adapter.backend,
+                    },
                 )
                 exit_code = 3
                 break

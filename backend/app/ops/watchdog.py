@@ -1,17 +1,26 @@
-"""ARFEZ AI v7.1 — Service Watchdog & Persistent Centralized Ops Halt Gate (Round 4 P0-4).
+"""ARFEZ AI v7.1 — Service Watchdog, Server-Authenticated Halt Clear & Hash-Chained Audit (Round 4.2 P0-1/P0-2).
 
-Enforces fail-closed halting for analysis/data jobs when security locks, prompt SHA-256,
-heartbeats, or watchdog execution itself fail. NEVER modifies thresholds, security locks,
-or broker/execution permissions. Clearing HALT requires authorized, auditable manual approval.
+Security guarantees:
+  - Clearing DEGRADED_HALT requires a server-verified OpsAuthContext derived strictly from
+    ARFEZ_ADMIN_TOKEN via constant-time hmac.compare_digest(). Bare caller-supplied roles
+    ('PROJECT_OWNER'/'ADMIN') or emails are NEVER accepted.
+  - Missing ARFEZ_ADMIN_TOKEN fails closed even in local development mode (zero bypass).
+  - ops_halt_audit forms an append-only SHA-256 hash chain (prev_hash -> record_hash).
+  - set_ops_halt() atomically transitions already-RUNNING jobs to ABORTED_BY_HALT.
+  - NEVER modifies thresholds, security locks, or broker/execution permissions.
 """
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from backend.app.security import SecurityConfig, _extract_bearer_token, load_security_config
 
 EXPECTED_LOCKS: Dict[str, bool] = {
     "LIVE_EXECUTION_ALLOWED": False,
@@ -25,11 +34,119 @@ EXPECTED_LOCKS: Dict[str, bool] = {
 }
 
 HALT_GATE_ID = "GLOBAL"
-ALLOWED_HALT_CLEAR_ROLES = frozenset({"ADMIN", "PROJECT_OWNER"})
+GENESIS_HASH = "0" * 64
+
+
+@dataclass(frozen=True)
+class OpsAuthContext:
+    """Server-verified authentication context required for clear_ops_halt()."""
+
+    actor_id: str
+    role: str
+    approval_ticket_id: str
+    issued_at_utc: str
+    verification_hmac: str
+
+
+def _compute_audit_record_hash(prev_hash: str, payload: Dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
+    return hashlib.sha256(f"{prev_hash}|{canonical}".encode("utf-8")).hexdigest()
+
+
+def _sign_auth_context(
+    *,
+    admin_token: str,
+    actor_id: str,
+    role: str,
+    approval_ticket_id: str,
+    issued_at_utc: str,
+) -> str:
+    msg = json.dumps(
+        {
+            "actor_id": actor_id,
+            "role": role,
+            "approval_ticket_id": approval_ticket_id,
+            "issued_at_utc": issued_at_utc,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hmac.new(admin_token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def issue_halt_clear_auth_context(
+    *,
+    authorization_header: Optional[str],
+    actor_id: str,
+    approval_ticket_id: str,
+    security_config: Optional[SecurityConfig] = None,
+    now_utc: Optional[datetime] = None,
+) -> OpsAuthContext:
+    """Verify server-side ARFEZ_ADMIN_TOKEN bearer auth and issue a signed OpsAuthContext.
+
+    Fail-closed: raises PermissionError if ARFEZ_ADMIN_TOKEN is unset, token is missing/invalid,
+    or a lower-privilege token (READER/OPERATOR) is presented.
+    """
+    cfg = security_config if security_config is not None else load_security_config()
+    if not cfg.admin_token:
+        raise PermissionError("HALT_CLEAR_DENIED: ARFEZ_ADMIN_TOKEN is not configured (fail-closed)")
+
+    presented = _extract_bearer_token(authorization_header)
+    if not presented:
+        raise PermissionError("HALT_CLEAR_DENIED: Missing or malformed Authorization: Bearer token")
+
+    if not hmac.compare_digest(presented, cfg.admin_token):
+        raise PermissionError("HALT_CLEAR_DENIED: Invalid or insufficient-privilege bearer token (ADMIN required)")
+
+    clean_actor = str(actor_id or "").strip()
+    clean_ticket = str(approval_ticket_id or "").strip()
+    if not clean_actor:
+        raise ValueError("HALT_CLEAR_DENIED: actor_id is required")
+    if not clean_ticket:
+        raise ValueError("HALT_CLEAR_DENIED: approval_ticket_id is required")
+
+    issued = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    role = "ADMIN"  # Derived strictly from verified server admin_token, never from caller
+    sig = _sign_auth_context(
+        admin_token=cfg.admin_token,
+        actor_id=clean_actor[:120],
+        role=role,
+        approval_ticket_id=clean_ticket[:120],
+        issued_at_utc=issued,
+    )
+    return OpsAuthContext(
+        actor_id=clean_actor[:120],
+        role=role,
+        approval_ticket_id=clean_ticket[:120],
+        issued_at_utc=issued,
+        verification_hmac=sig,
+    )
+
+
+def _verify_auth_context(auth_context: Any, cfg: SecurityConfig) -> OpsAuthContext:
+    if not cfg.admin_token:
+        raise PermissionError("HALT_CLEAR_DENIED: ARFEZ_ADMIN_TOKEN is not configured (fail-closed)")
+    if not isinstance(auth_context, OpsAuthContext):
+        raise PermissionError("HALT_CLEAR_DENIED: Verified server OpsAuthContext is required")
+    if auth_context.role != "ADMIN":
+        raise PermissionError(f"HALT_CLEAR_DENIED: Role '{auth_context.role}' is not authorized (ADMIN required)")
+    if not auth_context.actor_id.strip() or not auth_context.approval_ticket_id.strip():
+        raise PermissionError("HALT_CLEAR_DENIED: Incomplete OpsAuthContext fields")
+    expected_sig = _sign_auth_context(
+        admin_token=cfg.admin_token,
+        actor_id=auth_context.actor_id,
+        role=auth_context.role,
+        approval_ticket_id=auth_context.approval_ticket_id,
+        issued_at_utc=auth_context.issued_at_utc,
+    )
+    if not hmac.compare_digest(str(auth_context.verification_hmac or ""), expected_sig):
+        raise PermissionError("HALT_CLEAR_DENIED: Forged or invalid OpsAuthContext signature")
+    return auth_context
 
 
 def ensure_ops_halt_schema(adapter: Any) -> None:
-    """Create SQLite ops_halt_state and ops_halt_audit tables if running on SQLite dev/test."""
+    """Create SQLite ops_halt_state and hash-chained ops_halt_audit tables if running on SQLite."""
     if getattr(adapter, "backend", "sqlite") == "postgres":
         return
     with adapter.transaction() as conn:
@@ -52,12 +169,16 @@ def ensure_ops_halt_schema(adapter: Any) -> None:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS ops_halt_audit (
-                event_id TEXT PRIMARY KEY,
+                event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT UNIQUE NOT NULL,
                 gate_id TEXT NOT NULL,
                 event_type TEXT NOT NULL,
                 actor TEXT NOT NULL,
+                approval_ticket_id TEXT,
                 reason TEXT NOT NULL,
                 details_json TEXT NOT NULL,
+                prev_hash TEXT NOT NULL,
+                record_hash TEXT NOT NULL,
                 created_at_utc TEXT NOT NULL
             )
             """
@@ -71,6 +192,165 @@ def ensure_ops_halt_schema(adapter: Any) -> None:
             """,
             (HALT_GATE_ID, now_iso),
         )
+
+
+def _append_audit_row_pg(
+    cur: Any,
+    *,
+    event_id: str,
+    event_type: str,
+    actor: str,
+    approval_ticket_id: Optional[str],
+    reason: str,
+    details_obj: Dict[str, Any],
+    created_at_dt: datetime,
+) -> str:
+    cur.execute(
+        "SELECT record_hash FROM ops_halt_audit WHERE gate_id = %s ORDER BY event_seq DESC LIMIT 1 FOR UPDATE",
+        (HALT_GATE_ID,),
+    )
+    prev_row = cur.fetchone()
+    prev_hash = str(prev_row[0]) if prev_row else GENESIS_HASH
+    created_iso = created_at_dt.astimezone(timezone.utc).isoformat()
+    payload = {
+        "event_id": event_id,
+        "gate_id": HALT_GATE_ID,
+        "event_type": event_type,
+        "actor": actor,
+        "approval_ticket_id": approval_ticket_id,
+        "reason": reason,
+        "details": details_obj,
+        "created_at_utc": created_iso,
+    }
+    rec_hash = _compute_audit_record_hash(prev_hash, payload)
+    cur.execute(
+        """
+        INSERT INTO ops_halt_audit (
+            event_id, gate_id, event_type, actor, approval_ticket_id,
+            reason, details_json, prev_hash, record_hash, created_at_utc
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s)
+        """,
+        (
+            event_id,
+            HALT_GATE_ID,
+            event_type,
+            actor,
+            approval_ticket_id,
+            reason,
+            json.dumps(details_obj, sort_keys=True, default=str),
+            prev_hash,
+            rec_hash,
+            created_at_dt,
+        ),
+    )
+    return rec_hash
+
+
+def _append_audit_row_sqlite(
+    conn: Any,
+    *,
+    event_id: str,
+    event_type: str,
+    actor: str,
+    approval_ticket_id: Optional[str],
+    reason: str,
+    details_obj: Dict[str, Any],
+    created_at_dt: datetime,
+) -> str:
+    prev_row = conn.execute(
+        "SELECT record_hash FROM ops_halt_audit WHERE gate_id = ? ORDER BY event_seq DESC LIMIT 1",
+        (HALT_GATE_ID,),
+    ).fetchone()
+    prev_hash = str(prev_row[0]) if prev_row else GENESIS_HASH
+    created_iso = created_at_dt.astimezone(timezone.utc).isoformat()
+    payload = {
+        "event_id": event_id,
+        "gate_id": HALT_GATE_ID,
+        "event_type": event_type,
+        "actor": actor,
+        "approval_ticket_id": approval_ticket_id,
+        "reason": reason,
+        "details": details_obj,
+        "created_at_utc": created_iso,
+    }
+    rec_hash = _compute_audit_record_hash(prev_hash, payload)
+    conn.execute(
+        """
+        INSERT INTO ops_halt_audit (
+            event_id, gate_id, event_type, actor, approval_ticket_id,
+            reason, details_json, prev_hash, record_hash, created_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            event_id,
+            HALT_GATE_ID,
+            event_type,
+            actor,
+            approval_ticket_id,
+            reason,
+            json.dumps(details_obj, sort_keys=True, default=str),
+            prev_hash,
+            rec_hash,
+            created_iso,
+        ),
+    )
+    return rec_hash
+
+
+def verify_ops_halt_audit_chain(adapter: Any) -> Dict[str, Any]:
+    """Independently verify SHA-256 hash chain integrity across ops_halt_audit."""
+    backend = getattr(adapter, "backend", "sqlite")
+    if backend == "postgres":
+        with adapter.transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT event_id, event_type, actor, approval_ticket_id,
+                           reason, details_json, prev_hash, record_hash, created_at_utc
+                    FROM ops_halt_audit
+                    WHERE gate_id = %s
+                    ORDER BY event_seq ASC
+                    """,
+                    (HALT_GATE_ID,),
+                )
+                rows = cur.fetchall()
+    else:
+        ensure_ops_halt_schema(adapter)
+        with adapter.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_id, event_type, actor, approval_ticket_id,
+                       reason, details_json, prev_hash, record_hash, created_at_utc
+                FROM ops_halt_audit
+                WHERE gate_id = ?
+                ORDER BY event_seq ASC
+                """,
+                (HALT_GATE_ID,),
+            ).fetchall()
+
+    expected_prev = GENESIS_HASH
+    for r in rows:
+        event_id, event_type, actor, ticket, reason, raw_details, prev_hash, rec_hash, created_raw = r
+        if str(prev_hash) != expected_prev:
+            return {"ok": False, "event_count": len(rows), "broken_event_id": str(event_id), "reason": "PREV_HASH_MISMATCH"}
+        details_obj = json.loads(raw_details) if isinstance(raw_details, str) else (raw_details or {})
+        created_iso = created_raw.astimezone(timezone.utc).isoformat() if isinstance(created_raw, datetime) else str(created_raw)
+        payload = {
+            "event_id": str(event_id),
+            "gate_id": HALT_GATE_ID,
+            "event_type": str(event_type),
+            "actor": str(actor),
+            "approval_ticket_id": ticket,
+            "reason": str(reason),
+            "details": details_obj,
+            "created_at_utc": created_iso,
+        }
+        calc = _compute_audit_record_hash(expected_prev, payload)
+        if not hmac.compare_digest(calc, str(rec_hash)):
+            return {"ok": False, "event_count": len(rows), "broken_event_id": str(event_id), "reason": "RECORD_HASH_MISMATCH"}
+        expected_prev = str(rec_hash)
+
+    return {"ok": True, "event_count": len(rows), "broken_event_id": None, "latest_hash": expected_prev}
 
 
 def get_ops_halt_state(adapter: Any) -> Dict[str, Any]:
@@ -130,10 +410,9 @@ def get_ops_halt_state(adapter: Any) -> Dict[str, Any]:
             }
         raw_details = row[4]
         details = json.loads(raw_details) if isinstance(raw_details, str) else (raw_details or {})
-        halted_bool = bool(row[0])
         return {
             "gate_id": HALT_GATE_ID,
-            "halted": halted_bool,
+            "halted": bool(row[0]),
             "status": str(row[1]),
             "reason": str(row[2]),
             "source": str(row[3]),
@@ -165,14 +444,17 @@ def set_ops_halt(
     source: str = "WATCHDOG",
     details: Optional[Dict[str, Any]] = None,
     now_utc: Optional[datetime] = None,
+    abort_running_jobs: bool = True,
 ) -> Dict[str, Any]:
-    """Atomically persist DEGRADED_HALT state and append HALT_TRIGGERED audit event."""
+    """Atomically persist DEGRADED_HALT, abort in-flight RUNNING jobs, and append hash-chained audit row."""
     now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     safe_reason = str(reason or "UNSPECIFIED_HALT")[:500]
     safe_source = str(source or "WATCHDOG")[:100]
-    details_str = json.dumps(details or {}, sort_keys=True, default=str)
+    details_obj = dict(details or {})
+    details_str = json.dumps(details_obj, sort_keys=True, default=str)
     event_id = f"halt-{uuid.uuid4().hex[:12]}"
     backend = getattr(adapter, "backend", "sqlite")
+    aborted_count = 0
 
     if backend == "postgres":
         with adapter.transaction() as conn:
@@ -193,13 +475,28 @@ def set_ops_halt(
                     """,
                     (HALT_GATE_ID, safe_reason, safe_source, details_str, now, now),
                 )
-                cur.execute(
-                    """
-                    INSERT INTO ops_halt_audit (
-                        event_id, gate_id, event_type, actor, reason, details_json, created_at_utc
-                    ) VALUES (%s, %s, 'HALT_TRIGGERED', %s, %s, %s::jsonb, %s)
-                    """,
-                    (event_id, HALT_GATE_ID, safe_source, safe_reason, details_str, now),
+                if abort_running_jobs:
+                    cur.execute(
+                        """
+                        UPDATE job_runs
+                        SET status = 'ABORTED_BY_HALT',
+                            finished_at_utc = %s,
+                            last_error = %s
+                        WHERE status = 'RUNNING'
+                        """,
+                        (now, f"ABORTED_BY_HALT:{safe_reason}"[:1000]),
+                    )
+                    aborted_count = cur.rowcount or 0
+                details_obj["aborted_running_jobs"] = aborted_count
+                rec_hash = _append_audit_row_pg(
+                    cur,
+                    event_id=event_id,
+                    event_type="HALT_TRIGGERED",
+                    actor=safe_source,
+                    approval_ticket_id=None,
+                    reason=safe_reason,
+                    details_obj=details_obj,
+                    created_at_dt=now,
                 )
     else:
         ensure_ops_halt_schema(adapter)
@@ -220,13 +517,31 @@ def set_ops_halt(
                 """,
                 (HALT_GATE_ID, safe_reason, safe_source, details_str, now.isoformat(), now.isoformat()),
             )
-            conn.execute(
-                """
-                INSERT INTO ops_halt_audit (
-                    event_id, gate_id, event_type, actor, reason, details_json, created_at_utc
-                ) VALUES (?, ?, 'HALT_TRIGGERED', ?, ?, ?, ?)
-                """,
-                (event_id, HALT_GATE_ID, safe_source, safe_reason, details_str, now.isoformat()),
+            if abort_running_jobs:
+                try:
+                    cur = conn.execute(
+                        """
+                        UPDATE job_runs
+                        SET status = 'ABORTED_BY_HALT',
+                            finished_at_utc = ?,
+                            last_error = ?
+                        WHERE status = 'RUNNING'
+                        """,
+                        (now.isoformat(), f"ABORTED_BY_HALT:{safe_reason}"[:1000]),
+                    )
+                    aborted_count = max(0, cur.rowcount)
+                except Exception:
+                    aborted_count = 0
+            details_obj["aborted_running_jobs"] = aborted_count
+            rec_hash = _append_audit_row_sqlite(
+                conn,
+                event_id=event_id,
+                event_type="HALT_TRIGGERED",
+                actor=safe_source,
+                approval_ticket_id=None,
+                reason=safe_reason,
+                details_obj=details_obj,
+                created_at_dt=now,
             )
     return {
         "gate_id": HALT_GATE_ID,
@@ -234,37 +549,38 @@ def set_ops_halt(
         "status": "DEGRADED_HALT",
         "reason": safe_reason,
         "source": safe_source,
+        "aborted_running_jobs": aborted_count,
         "event_id": event_id,
+        "record_hash": rec_hash,
     }
 
 
 def clear_ops_halt(
     adapter: Any,
     *,
-    approved_by: str,
+    auth_context: OpsAuthContext,
     approval_reason: str,
-    actor_role: str = "",
     manual_approval_confirmed: bool = False,
+    security_config: Optional[SecurityConfig] = None,
     now_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Clear persistent DEGRADED_HALT ONLY with explicit authorized manual approval & audit trail."""
+    """Clear persistent DEGRADED_HALT ONLY with server-verified ADMIN OpsAuthContext & hash-chained audit."""
     if manual_approval_confirmed is not True:
         raise PermissionError("HALT_CLEAR_DENIED: manual_approval_confirmed=True is required (never auto-cleared)")
-    role_norm = str(actor_role or "").strip().upper()
-    if role_norm not in ALLOWED_HALT_CLEAR_ROLES:
-        raise PermissionError(
-            f"HALT_CLEAR_DENIED: actor_role '{role_norm or 'MISSING'}' not authorized (required: {sorted(ALLOWED_HALT_CLEAR_ROLES)})"
-        )
-    actor_clean = str(approved_by or "").strip()
+    cfg = security_config if security_config is not None else load_security_config()
+    verified_ctx = _verify_auth_context(auth_context, cfg)
     reason_clean = str(approval_reason or "").strip()
-    if not actor_clean:
-        raise ValueError("HALT_CLEAR_DENIED: approved_by is required")
     if not reason_clean:
         raise ValueError("HALT_CLEAR_DENIED: approval_reason is required")
 
     now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     event_id = f"halt-clr-{uuid.uuid4().hex[:12]}"
-    details_str = json.dumps({"actor_role": role_norm, "manual_approval_confirmed": True}, sort_keys=True)
+    details_obj = {
+        "role": verified_ctx.role,
+        "manual_approval_confirmed": True,
+        "auth_issued_at_utc": verified_ctx.issued_at_utc,
+        "auth_hmac_prefix": verified_ctx.verification_hmac[:16],
+    }
     backend = getattr(adapter, "backend", "sqlite")
 
     if backend == "postgres":
@@ -282,15 +598,17 @@ def clear_ops_halt(
                         updated_at_utc = %s
                     WHERE gate_id = %s
                     """,
-                    (reason_clean[:500], actor_clean[:120], now, now, HALT_GATE_ID),
+                    (reason_clean[:500], verified_ctx.actor_id, now, now, HALT_GATE_ID),
                 )
-                cur.execute(
-                    """
-                    INSERT INTO ops_halt_audit (
-                        event_id, gate_id, event_type, actor, reason, details_json, created_at_utc
-                    ) VALUES (%s, %s, 'HALT_CLEARED', %s, %s, %s::jsonb, %s)
-                    """,
-                    (event_id, HALT_GATE_ID, f"{role_norm}:{actor_clean[:100]}", reason_clean[:500], details_str, now),
+                rec_hash = _append_audit_row_pg(
+                    cur,
+                    event_id=event_id,
+                    event_type="HALT_CLEARED",
+                    actor=f"{verified_ctx.role}:{verified_ctx.actor_id}",
+                    approval_ticket_id=verified_ctx.approval_ticket_id,
+                    reason=reason_clean[:500],
+                    details_obj=details_obj,
+                    created_at_dt=now,
                 )
     else:
         ensure_ops_halt_schema(adapter)
@@ -307,24 +625,28 @@ def clear_ops_halt(
                     updated_at_utc = ?
                 WHERE gate_id = ?
                 """,
-                (reason_clean[:500], actor_clean[:120], now.isoformat(), now.isoformat(), HALT_GATE_ID),
+                (reason_clean[:500], verified_ctx.actor_id, now.isoformat(), now.isoformat(), HALT_GATE_ID),
             )
-            conn.execute(
-                """
-                INSERT INTO ops_halt_audit (
-                    event_id, gate_id, event_type, actor, reason, details_json, created_at_utc
-                ) VALUES (?, ?, 'HALT_CLEARED', ?, ?, ?, ?)
-                """,
-                (event_id, HALT_GATE_ID, f"{role_norm}:{actor_clean[:100]}", reason_clean[:500], details_str, now.isoformat()),
+            rec_hash = _append_audit_row_sqlite(
+                conn,
+                event_id=event_id,
+                event_type="HALT_CLEARED",
+                actor=f"{verified_ctx.role}:{verified_ctx.actor_id}",
+                approval_ticket_id=verified_ctx.approval_ticket_id,
+                reason=reason_clean[:500],
+                details_obj=details_obj,
+                created_at_dt=now,
             )
     return {
         "gate_id": HALT_GATE_ID,
         "halted": False,
         "status": "RUNNING",
-        "cleared_by": actor_clean,
-        "actor_role": role_norm,
+        "cleared_by": verified_ctx.actor_id,
+        "role": verified_ctx.role,
+        "approval_ticket_id": verified_ctx.approval_ticket_id,
         "reason": reason_clean,
         "event_id": event_id,
+        "record_hash": rec_hash,
     }
 
 

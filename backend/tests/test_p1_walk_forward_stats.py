@@ -22,9 +22,13 @@ from backend.app.validation.benchmarks import (
 from backend.app.validation.cost_simulator import CostSimulator
 from backend.app.validation.pit_contract_checks import PITViolationError
 from backend.app.validation.pit_dataset import (
+    SURVIVORSHIP_SECRETS_ENV_VAR,
+    TRUSTED_SURVIVORSHIP_PROVIDERS,
     PitDatasetBuilder,
+    _sha256_canonical,
     compute_dataset_canonical_sha256,
     compute_dataset_date_range,
+    load_trusted_survivorship_providers,
     sign_survivorship_attestation,
     verify_survivorship_evidence,
 )
@@ -39,8 +43,10 @@ from backend.app.validation.statistics import (
 )
 from backend.app.validation.strategy_protocol import FoldStrategy, LookaheadError
 from backend.app.validation.walk_forward import (
+    ALLOWED_TARGET_FIELDS,
     PurgedEmbargoSplitter,
     WalkForwardRunner,
+    _build_isolated_oos_view,
     compute_lookahead_audit,
 )
 
@@ -48,41 +54,102 @@ _UNIT_TEST_PROVIDER_SECRET = "unit-test-only-hmac-key-not-production"
 _UNIT_TEST_REGISTRY = {"UNIT_TEST_SIGNED_ARCHIVE": _UNIT_TEST_PROVIDER_SECRET}
 
 
-def _signed_survivorship_fixture(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Build a cryptographically signed unit-test survivorship fixture matching actual rows."""
+def _membership_fixture() -> List[Dict[str, Any]]:
+    return [
+        {"index_code": "SP500", "security_id": "SEC_A", "effective_from": "2020-01-01", "effective_to": None},
+        {"index_code": "SP500", "security_id": "SEC_B", "effective_from": "2020-01-01", "effective_to": None},
+    ]
+
+
+def _delisting_fixture(dr: Sequence[str]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "security_id": "SEC_DELISTED",
+            "symbol": "DLST",
+            "delisting_date": str(dr[0]),
+            "final_return": -0.35,
+            "reason": "ACQUISITION",
+        }
+    ]
+
+
+def _corporate_action_fixture(dr: Sequence[str]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "security_id": "SEC_A",
+            "action_type": "SPLIT",
+            "ex_date": str(dr[0]),
+            "ratio": 2.0,
+        }
+    ]
+
+
+def _signed_survivorship_fixture(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    membership_rows: Sequence[Dict[str, Any]] | None = None,
+    delisting_rows: Sequence[Dict[str, Any]] | None = None,
+    corporate_action_rows: Sequence[Dict[str, Any]] | None = None,
+    signing_secret: str = _UNIT_TEST_PROVIDER_SECRET,
+    source: str = "UNIT_TEST_SIGNED_ARCHIVE",
+) -> Dict[str, Any]:
+    """Build a cryptographically signed unit-test survivorship fixture binding all evidence tables."""
     ds_sha = compute_dataset_canonical_sha256(rows)
     dr = compute_dataset_date_range(rows)
     assert dr is not None
+    mem_rows = list(membership_rows) if membership_rows is not None else _membership_fixture()
+    dl_rows = list(delisting_rows) if delisting_rows is not None else _delisting_fixture(dr)
+    ca_rows = list(corporate_action_rows) if corporate_action_rows is not None else _corporate_action_fixture(dr)
+
+    mem_sha = _sha256_canonical(
+        sorted(
+            (dict(r) for r in mem_rows),
+            key=lambda r: (str(r.get("security_id") or r.get("symbol") or ""), str(r.get("effective_from") or "")),
+        )
+    )
+    dl_sha = _sha256_canonical(
+        sorted(
+            (dict(r) for r in dl_rows),
+            key=lambda r: (str(r.get("security_id") or r.get("symbol") or ""), str(r.get("delisting_date") or "")),
+        )
+    )
+    ca_sha = _sha256_canonical(
+        sorted(
+            (dict(r) for r in ca_rows),
+            key=lambda r: (
+                str(r.get("security_id") or r.get("symbol") or ""),
+                str(r.get("ex_date") or ""),
+                str(r.get("action_type") or ""),
+            ),
+        )
+    )
+
     sig = sign_survivorship_attestation(
-        source="UNIT_TEST_SIGNED_ARCHIVE",
+        source=source,
         index_code="SP500",
         date_range=dr,
-        membership_row_count=2,
-        corporate_action_row_count=1,
+        membership_row_count=len(mem_rows),
+        corporate_action_row_count=len(ca_rows),
         delisting_coverage_verified=True,
         dataset_sha256=ds_sha,
-        signing_secret=_UNIT_TEST_PROVIDER_SECRET,
+        signing_secret=signing_secret,
+        membership_rows_sha256=mem_sha,
+        delisting_rows_sha256=dl_sha,
+        corporate_action_rows_sha256=ca_sha,
     )
     return {
         "universe_status": "SURVIVORSHIP_FREE",
         "index_code": "SP500",
-        "source": "UNIT_TEST_SIGNED_ARCHIVE",
+        "source": source,
         "date_range": dr,
-        "membership_row_count": 2,
-        "corporate_action_row_count": 1,
+        "membership_row_count": len(mem_rows),
+        "corporate_action_row_count": len(ca_rows),
         "delisting_coverage_verified": True,
         "corporate_actions_verified": True,
         "provider_verification_status": "VERIFIED",
         "dataset_sha256": ds_sha,
         "provider_attestation_signature": sig,
     }
-
-
-def _membership_fixture() -> List[Dict[str, Any]]:
-    return [
-        {"index_code": "SP500", "security_id": "SEC_A", "effective_from": "2020-01-01", "effective_to": None},
-        {"index_code": "SP500", "security_id": "SEC_B", "effective_from": "2020-01-01", "effective_to": None},
-    ]
 
 
 def _make_pit_series(
@@ -302,14 +369,27 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
         self.assertIn("survivorship_verified", res_bare["lookahead_failure_reasons"])
 
         # Complete signed & SHA-verified survivorship evidence passes all 5 gates
-        ev = _signed_survivorship_fixture(rows)
+        dr = compute_dataset_date_range(rows)
+        assert dr is not None
+        mem_rows = _membership_fixture()
+        dl_rows = _delisting_fixture(dr)
+        ca_rows = _corporate_action_fixture(dr)
+        ev = _signed_survivorship_fixture(
+            rows,
+            membership_rows=mem_rows,
+            delisting_rows=dl_rows,
+            corporate_action_rows=ca_rows,
+        )
         res_sf = runner.run(
             rows,
             strategy_factory=_MeanSignFoldStrategy,
             universe_status="SURVIVORSHIP_FREE",
             survivorship_evidence=ev,
-            membership_rows=_membership_fixture(),
+            membership_rows=mem_rows,
+            delisting_rows=dl_rows,
+            corporate_action_rows=ca_rows,
             trusted_provider_registry=_UNIT_TEST_REGISTRY,
+            allow_test_registry=True,
             bootstrap_n=200,
         )
         self.assertTrue(res_sf["spec_compliant_189_63"])
@@ -356,6 +436,7 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
             res = runner.run(
                 rows,
                 strategy_factory=lambda k=forbidden_key: _OosFieldProbeStrategy(k),
+                reject_unknown_oos_fields=False,
                 bootstrap_n=50,
             )
             self.assertNotIn(forbidden_key, res["predict_feature_allowlist"])
@@ -368,32 +449,95 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
         with self.assertRaises(LookaheadError):
             runner.run(rows, strategy_factory=_MeanSignFoldStrategy, feature_fields=["raw_return"], bootstrap_n=50)
 
-        # Reject unknown OOS fields mode fails closed
+        # Default reject_unknown_oos_fields=True MUST fail closed on secret_future_leak without explicit flag
         with self.assertRaises(LookaheadError):
-            runner.run(rows, strategy_factory=_MeanSignFoldStrategy, reject_unknown_oos_fields=True, bootstrap_n=50)
+            runner.run(rows, strategy_factory=_MeanSignFoldStrategy, bootstrap_n=50)
 
         # Strategy trying to return realized 'net_return' directly (bypassing runner evaluation) fails closed
         with self.assertRaises(LookaheadError) as ctx:
             runner.run(
                 rows,
                 strategy_factory=lambda: _OosFieldProbeStrategy("raw_return", return_net=True),
+                reject_unknown_oos_fields=False,
                 bootstrap_n=50,
             )
         self.assertIn("STRATEGY_RETURNED_REALIZED_RETURN_FORBIDDEN", str(ctx.exception))
 
-        # Nested container inside an allowlisted feature is stripped (cannot hide future returns)
+        # Nested container inside an allowlisted feature is stripped when opt-out or rejected by default
         nested_rows = [dict(r, arfez_score={"hidden_future": 0.99}) for r in rows]
-        res_nested = runner.run(nested_rows, strategy_factory=_MeanSignFoldStrategy, bootstrap_n=50)
+        with self.assertRaises(LookaheadError):
+            runner.run(nested_rows, strategy_factory=_MeanSignFoldStrategy, bootstrap_n=50)
+        res_nested = runner.run(
+            nested_rows,
+            strategy_factory=_MeanSignFoldStrategy,
+            reject_unknown_oos_fields=False,
+            bootstrap_n=50,
+        )
         self.assertIn("arfez_score:non_scalar", res_nested["oos_dropped_unknown_fields"])
+
+    def test_round4_2_p0_3_target_field_allowlist_and_oos_isolation(self) -> None:
+        rows = _make_pit_series(320, base_ret=0.001)
+        for r in rows:
+            r["total_return"] = r["raw_return"] * 1.05
+            r["forward_return"] = r["raw_return"] * 0.95
+            r["close"] = 100.0 + r["raw_return"] * 100.0
+            r["volume"] = 1000000.0
+            r["arfez_score"] = 72.5
+
+        splitter = PurgedEmbargoSplitter(is_window=189, oos_window=63, label_horizon_bars=5, embargo_bars=10)
+        runner = WalkForwardRunner(splitter=splitter)
+
+        # 1. Valid target fields: accepted, strictly stripped from predict(), used in eval_labels
+        for valid_tf in ("raw_return", "total_return", "forward_return"):
+            self.assertIn(valid_tf, ALLOWED_TARGET_FIELDS)
+            res = runner.run(
+                rows,
+                strategy_factory=lambda k=valid_tf: _OosFieldProbeStrategy(k),
+                target_field=valid_tf,
+                bootstrap_n=50,
+            )
+            self.assertNotIn(valid_tf, res["predict_feature_allowlist"])
+            self.assertIn(valid_tf, res["oos_stripped_forbidden_fields"])
+
+        # 2. Causal features & unknown target field names MUST fail closed as target_field
+        for bad_tf in ("close", "volume", "arfez_score", "custom_future_label"):
+            self.assertNotIn(bad_tf, ALLOWED_TARGET_FIELDS)
+            with self.assertRaises(LookaheadError) as ctx:
+                runner.run(rows, strategy_factory=_MeanSignFoldStrategy, target_field=bad_tf, bootstrap_n=50)
+            self.assertIn(f"INVALID_OR_DISALLOWED_TARGET_FIELD:{bad_tf}", str(ctx.exception))
+            with self.assertRaises(LookaheadError):
+                _build_isolated_oos_view(rows[:5], allowlist=frozenset({"date", "close", "volume", "arfez_score"}), target_field=bad_tf)
+
+        # 3. Unknown extra field 'custom_future_label' on OOS rows is REJECTED by default (reject_unknown_oos_fields=True)
+        rows_with_extra = [dict(r, custom_future_label=0.42) for r in rows]
+        with self.assertRaises(LookaheadError) as ctx_extra:
+            runner.run(rows_with_extra, strategy_factory=_MeanSignFoldStrategy, target_field="raw_return", bootstrap_n=50)
+        self.assertIn("UNKNOWN_OOS_FIELD_REJECTED:custom_future_label", str(ctx_extra.exception))
 
     def test_round4_p0_3_survivorship_proof_blocks_forgery(self) -> None:
         rows = _make_pit_series(350, base_ret=0.001)
-        valid_ev = _signed_survivorship_fixture(rows)
+        dr = compute_dataset_date_range(rows)
+        assert dr is not None
         members = _membership_fixture()
+        dl_rows = _delisting_fixture(dr)
+        ca_rows = _corporate_action_fixture(dr)
+        valid_ev = _signed_survivorship_fixture(
+            rows,
+            membership_rows=members,
+            delisting_rows=dl_rows,
+            corporate_action_rows=ca_rows,
+        )
 
         # 1. Fake vendor + self-attested VERIFIED + valid hash format (no registry / no signature)
         fake_vendor = dict(valid_ev, source="TOTALLY_MADE_UP_VENDOR_XYZ")
-        res_v = verify_survivorship_evidence(universe_status="SURVIVORSHIP_FREE", survivorship_evidence=fake_vendor, dataset_rows=rows)
+        res_v = verify_survivorship_evidence(
+            universe_status="SURVIVORSHIP_FREE",
+            survivorship_evidence=fake_vendor,
+            dataset_rows=rows,
+            membership_rows=members,
+            delisting_rows=dl_rows,
+            corporate_action_rows=ca_rows,
+        )
         self.assertFalse(res_v["verified"])
         self.assertEqual(res_v["provider_verification_status"], "NOT_VERIFIED")
         self.assertIn("provider_not_in_trusted_registry", res_v["missing_requirements"])
@@ -405,7 +549,11 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
                 universe_status="SURVIVORSHIP_FREE",
                 survivorship_evidence=bad_ev,
                 dataset_rows=rows,
+                membership_rows=members,
+                delisting_rows=dl_rows,
+                corporate_action_rows=ca_rows,
                 trusted_provider_registry=_UNIT_TEST_REGISTRY,
+                allow_test_registry=True,
             )
             self.assertFalse(res_s["verified"])
             self.assertFalse(res_s["sha256_verified"])
@@ -416,7 +564,11 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
             universe_status="SURVIVORSHIP_FREE",
             survivorship_evidence=bad_dr,
             dataset_rows=rows,
+            membership_rows=members,
+            delisting_rows=dl_rows,
+            corporate_action_rows=ca_rows,
             trusted_provider_registry=_UNIT_TEST_REGISTRY,
+            allow_test_registry=True,
         )
         self.assertFalse(res_dr["verified"])
         self.assertFalse(res_dr["date_range_verified"])
@@ -428,7 +580,10 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
             survivorship_evidence=bad_mem,
             dataset_rows=rows,
             membership_rows=members,
+            delisting_rows=dl_rows,
+            corporate_action_rows=ca_rows,
             trusted_provider_registry=_UNIT_TEST_REGISTRY,
+            allow_test_registry=True,
         )
         self.assertFalse(res_m["verified"])
 
@@ -440,7 +595,10 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
             survivorship_evidence=valid_ev,
             dataset_rows=tampered,
             membership_rows=members,
+            delisting_rows=dl_rows,
+            corporate_action_rows=ca_rows,
             trusted_provider_registry=_UNIT_TEST_REGISTRY,
+            allow_test_registry=True,
         )
         self.assertFalse(res_t["verified"])
         self.assertFalse(res_t["sha256_verified"])
@@ -451,10 +609,156 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
             survivorship_evidence=valid_ev,
             dataset_rows=rows,
             membership_rows=members,
+            delisting_rows=dl_rows,
+            corporate_action_rows=ca_rows,
         )
         self.assertFalse(res_default["verified"])
         self.assertEqual(res_default["provider_verification_status"], "NOT_VERIFIED")
         self.assertFalse(res_default["provider_signature_verified"])
+
+    def test_round4_2_p0_4_survivorship_registry_immutable_env_and_row_validation(self) -> None:
+        import json
+        import os
+        from unittest import mock
+
+        rows = _make_pit_series(260, base_ret=0.001)
+        dr = compute_dataset_date_range(rows)
+        assert dr is not None
+        mem_rows = _membership_fixture()
+        dl_rows = _delisting_fixture(dr)
+        ca_rows = _corporate_action_fixture(dr)
+        env_secret = "server-env-hmac-secret-9876543210-real"
+        ev_env = _signed_survivorship_fixture(
+            rows,
+            membership_rows=mem_rows,
+            delisting_rows=dl_rows,
+            corporate_action_rows=ca_rows,
+            signing_secret=env_secret,
+            source="SERVER_ARCHIVE",
+        )
+
+        # 1. Global TRUSTED_SURVIVORSHIP_PROVIDERS is immutable (MappingProxyType)
+        with self.assertRaises(TypeError):
+            TRUSTED_SURVIVORSHIP_PROVIDERS["ATTACKER"] = "evil-secret"  # type: ignore[index]
+
+        # 2. Caller-injected registry rejected without allow_test_registry=True
+        with self.assertRaises(PermissionError):
+            verify_survivorship_evidence(
+                universe_status="SURVIVORSHIP_FREE",
+                survivorship_evidence=ev_env,
+                dataset_rows=rows,
+                membership_rows=mem_rows,
+                delisting_rows=dl_rows,
+                corporate_action_rows=ca_rows,
+                trusted_provider_registry={"SERVER_ARCHIVE": env_secret},
+            )
+
+        # 3. Caller-injected registry ALSO rejected in production/shadow even WITH allow_test_registry=True
+        for restricted_env in ("production", "shadow"):
+            with mock.patch.dict(os.environ, {"ARFEZ_ENV": restricted_env}, clear=False):
+                with self.assertRaises(PermissionError):
+                    verify_survivorship_evidence(
+                        universe_status="SURVIVORSHIP_FREE",
+                        survivorship_evidence=ev_env,
+                        dataset_rows=rows,
+                        membership_rows=mem_rows,
+                        delisting_rows=dl_rows,
+                        corporate_action_rows=ca_rows,
+                        trusted_provider_registry={"SERVER_ARCHIVE": env_secret},
+                        allow_test_registry=True,
+                    )
+
+        # 4. Server env ARFEZ_SURVIVORSHIP_PROVIDER_SECRETS_JSON enables verification with zero caller injection
+        env_json = json.dumps({"SERVER_ARCHIVE": env_secret})
+        with mock.patch.dict(os.environ, {SURVIVORSHIP_SECRETS_ENV_VAR: env_json}, clear=False):
+            loaded = load_trusted_survivorship_providers()
+            self.assertIn("SERVER_ARCHIVE", loaded)
+            with self.assertRaises(TypeError):
+                loaded["MUTATE"] = "no"  # type: ignore[index]
+
+            ok_res = verify_survivorship_evidence(
+                universe_status="SURVIVORSHIP_FREE",
+                survivorship_evidence=ev_env,
+                dataset_rows=rows,
+                membership_rows=mem_rows,
+                delisting_rows=dl_rows,
+                corporate_action_rows=ca_rows,
+            )
+            self.assertTrue(ok_res["verified"])
+            self.assertTrue(ok_res["membership_rows_verified"])
+            self.assertTrue(ok_res["delisting_rows_verified"])
+            self.assertTrue(ok_res["corporate_action_rows_verified"])
+
+            # Missing each required evidence table MUST fail closed
+            self.assertFalse(
+                verify_survivorship_evidence(
+                    universe_status="SURVIVORSHIP_FREE",
+                    survivorship_evidence=ev_env,
+                    dataset_rows=rows,
+                    membership_rows=None,
+                    delisting_rows=dl_rows,
+                    corporate_action_rows=ca_rows,
+                )["verified"]
+            )
+            self.assertFalse(
+                verify_survivorship_evidence(
+                    universe_status="SURVIVORSHIP_FREE",
+                    survivorship_evidence=ev_env,
+                    dataset_rows=rows,
+                    membership_rows=mem_rows,
+                    delisting_rows=None,
+                    corporate_action_rows=ca_rows,
+                )["verified"]
+            )
+            self.assertFalse(
+                verify_survivorship_evidence(
+                    universe_status="SURVIVORSHIP_FREE",
+                    survivorship_evidence=ev_env,
+                    dataset_rows=rows,
+                    membership_rows=mem_rows,
+                    delisting_rows=dl_rows,
+                    corporate_action_rows=None,
+                )["verified"]
+            )
+
+            # Out-of-range delisting row or invalid final_return MUST fail closed
+            bad_dl = [{"security_id": "SEC_X", "delisting_date": "2019-01-01", "final_return": -0.5}]
+            self.assertFalse(
+                verify_survivorship_evidence(
+                    universe_status="SURVIVORSHIP_FREE",
+                    survivorship_evidence=ev_env,
+                    dataset_rows=rows,
+                    membership_rows=mem_rows,
+                    delisting_rows=bad_dl,
+                    corporate_action_rows=ca_rows,
+                )["verified"]
+            )
+
+            # Tampered corporate action row reusing valid old signature MUST fail closed
+            tampered_ca = [dict(ca_rows[0], ratio=999.0)]
+            self.assertFalse(
+                verify_survivorship_evidence(
+                    universe_status="SURVIVORSHIP_FREE",
+                    survivorship_evidence=ev_env,
+                    dataset_rows=rows,
+                    membership_rows=mem_rows,
+                    delisting_rows=dl_rows,
+                    corporate_action_rows=tampered_ca,
+                )["verified"]
+            )
+
+            # Wrong HMAC signature MUST fail closed
+            bad_sig = dict(ev_env, provider_attestation_signature="f" * 64)
+            self.assertFalse(
+                verify_survivorship_evidence(
+                    universe_status="SURVIVORSHIP_FREE",
+                    survivorship_evidence=bad_sig,
+                    dataset_rows=rows,
+                    membership_rows=mem_rows,
+                    delisting_rows=dl_rows,
+                    corporate_action_rows=ca_rows,
+                )["verified"]
+            )
 
     def test_pit_dataset_builder_manifest_defaults_unverified(self) -> None:
         builder = PitDatasetBuilder()
@@ -533,8 +837,17 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
         rows = _make_pit_series(350, base_ret=0.001)
         splitter = PurgedEmbargoSplitter(is_window=189, oos_window=63, label_horizon_bars=5, embargo_bars=10)
         runner = WalkForwardRunner(splitter=splitter)
-        ev = _signed_survivorship_fixture(rows)
+        dr = compute_dataset_date_range(rows)
+        assert dr is not None
         members = _membership_fixture()
+        dl_rows = _delisting_fixture(dr)
+        ca_rows = _corporate_action_fixture(dr)
+        ev = _signed_survivorship_fixture(
+            rows,
+            membership_rows=members,
+            delisting_rows=dl_rows,
+            corporate_action_rows=ca_rows,
+        )
 
         for label, factory in (
             ("singleton", (lambda s: (lambda: s))(_MeanSignFoldStrategy())),
@@ -550,7 +863,10 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
                 universe_status="SURVIVORSHIP_FREE",
                 survivorship_evidence=ev,
                 membership_rows=members,
+                delisting_rows=dl_rows,
+                corporate_action_rows=ca_rows,
                 trusted_provider_registry=_UNIT_TEST_REGISTRY,
+                allow_test_registry=True,
                 bootstrap_n=100,
             )
             self.assertFalse(res["retrained_per_fold"], f"{label} should NOT pass retrained_per_fold")
@@ -565,7 +881,10 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
             universe_status="SURVIVORSHIP_FREE",
             survivorship_evidence=ev,
             membership_rows=members,
+            delisting_rows=dl_rows,
+            corporate_action_rows=ca_rows,
             trusted_provider_registry=_UNIT_TEST_REGISTRY,
+            allow_test_registry=True,
             bootstrap_n=100,
         )
         self.assertFalse(res_pre["retrained_per_fold"])

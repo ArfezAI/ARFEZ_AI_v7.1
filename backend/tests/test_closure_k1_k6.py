@@ -440,7 +440,24 @@ class TestClosureK6Ops(unittest.TestCase):
         import tempfile
         from backend.app.db.adapter import SQLiteAdapter
         from backend.app.db.config import resolve_database_config
-        from backend.app.ops.watchdog import clear_ops_halt, get_ops_halt_state
+        from backend.app.ops.watchdog import (
+            clear_ops_halt,
+            get_ops_halt_state,
+            issue_halt_clear_auth_context,
+            verify_ops_halt_audit_chain,
+        )
+        from backend.app.security import SecurityConfig
+
+        admin_tok = "unit-test-admin-token-0123456789abcdef"
+        op_tok = "unit-test-operator-token-0123456789ab"
+        sec_cfg = SecurityConfig(
+            env="test",
+            read_token="unit-test-reader-token-0123456789abcd",
+            api_token=op_tok,
+            admin_token=admin_tok,
+            allowed_origins=(),
+            rate_limit_per_min=120,
+        )
 
         with tempfile.TemporaryDirectory() as td:
             db_path = str(Path(td) / "ops_halt_test.db")
@@ -480,23 +497,44 @@ class TestClosureK6Ops(unittest.TestCase):
             w2 = JobWorker(adapter2, {"UNIFIED_CYCLE_DRY_RUN": lambda _p: {"status": "OK"}})
             self.assertEqual(w2.run_once(now_utc=t0)["status"], "HALTED")
 
-            # 4. Unauthorized/unconfirmed clear attempts MUST fail closed
+            # 4. Unconfirmed clear or wrong token MUST fail closed
+            auth_ctx = issue_halt_clear_auth_context(
+                authorization_header=f"Bearer {admin_tok}",
+                actor_id="owner@arfez.local",
+                approval_ticket_id="INC-2026-0042",
+                security_config=sec_cfg,
+                now_utc=t0,
+            )
             with self.assertRaises(PermissionError):
-                clear_ops_halt(adapter2, approved_by="bot", approval_reason="auto", actor_role="ADMIN", manual_approval_confirmed=False)
+                clear_ops_halt(
+                    adapter2,
+                    auth_context=auth_ctx,
+                    approval_reason="auto",
+                    manual_approval_confirmed=False,
+                    security_config=sec_cfg,
+                )
             with self.assertRaises(PermissionError):
-                clear_ops_halt(adapter2, approved_by="op", approval_reason="try", actor_role="OPERATOR", manual_approval_confirmed=True)
+                issue_halt_clear_auth_context(
+                    authorization_header=f"Bearer {op_tok}",
+                    actor_id="op@arfez.local",
+                    approval_ticket_id="INC-2026-0043",
+                    security_config=sec_cfg,
+                    now_utc=t0,
+                )
             self.assertTrue(get_ops_halt_state(adapter2)["halted"])
 
-            # 5. Authorized manual approval clears HALT and records audit trail
+            # 5. Server-verified ADMIN OpsAuthContext clears HALT and records hash-chained audit trail
             cleared = clear_ops_halt(
                 adapter2,
-                approved_by="owner@arfez.local",
+                auth_context=auth_ctx,
                 approval_reason="Verified locks restored",
-                actor_role="PROJECT_OWNER",
                 manual_approval_confirmed=True,
+                security_config=sec_cfg,
                 now_utc=t0,
             )
             self.assertFalse(cleared["halted"])
+            self.assertEqual(cleared["role"], "ADMIN")
+            self.assertEqual(cleared["approval_ticket_id"], "INC-2026-0042")
             self.assertFalse(get_ops_halt_state(adapter2)["halted"])
 
             # 6. After authorized manual clear, queued job resumes; then watchdog exception fails closed with persistent HALT & FAILED
@@ -518,11 +556,238 @@ class TestClosureK6Ops(unittest.TestCase):
             self.assertEqual(out_boom["db_status"], "FAILED")
             self.assertEqual(out_boom["job_key"], "wd:boom:1")
             self.assertTrue(get_ops_halt_state(adapter2)["halted"])
-            audit_rows = adapter2.conn.execute("SELECT event_type FROM ops_halt_audit ORDER BY created_at_utc ASC").fetchall()
+            audit_rows = adapter2.conn.execute("SELECT event_type FROM ops_halt_audit ORDER BY event_seq ASC").fetchall()
             event_types = [r[0] for r in audit_rows]
             self.assertEqual(event_types.count("HALT_TRIGGERED"), 2)
             self.assertEqual(event_types.count("HALT_CLEARED"), 1)
+            self.assertTrue(verify_ops_halt_audit_chain(adapter2)["ok"])
             adapter2.close()
+
+    def test_round4_2_p0_1_halt_clear_blocks_spoofing_and_verifies_audit_chain(self) -> None:
+        import tempfile
+        from backend.app.db.adapter import SQLiteAdapter
+        from backend.app.db.config import resolve_database_config
+        from backend.app.ops.watchdog import (
+            OpsAuthContext,
+            clear_ops_halt,
+            get_ops_halt_state,
+            issue_halt_clear_auth_context,
+            set_ops_halt,
+            verify_ops_halt_audit_chain,
+        )
+        from backend.app.security import SecurityConfig
+
+        admin_tok = "r42-admin-secret-token-9876543210abcd"
+        op_tok = "r42-operator-secret-token-9876543210"
+        rd_tok = "r42-reader-secret-token-9876543210ab"
+        sec_cfg = SecurityConfig(
+            env="development",
+            read_token=rd_tok,
+            api_token=op_tok,
+            admin_token=admin_tok,
+            allowed_origins=(),
+            rate_limit_per_min=120,
+        )
+        no_admin_cfg = SecurityConfig(
+            env="development",
+            read_token=rd_tok,
+            api_token=op_tok,
+            admin_token=None,
+            allowed_origins=(),
+            rate_limit_per_min=120,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td) / "r42_auth.db")
+            cfg = resolve_database_config(env="development", sqlite_db_path=db_path)
+            adapter = SQLiteAdapter(cfg)
+            t0 = datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc)
+            set_ops_halt(adapter, reason="WATCHDOG_TEST", source="WATCHDOG", now_utc=t0)
+            self.assertTrue(get_ops_halt_state(adapter)["halted"])
+
+            # 1. Old spoofable actor_role / approved_by params are rejected by signature
+            with self.assertRaises(TypeError):
+                clear_ops_halt(  # type: ignore[call-arg]
+                    adapter,
+                    approved_by="fake-owner@arfez.local",
+                    actor_role="PROJECT_OWNER",
+                    approval_reason="spoof",
+                    manual_approval_confirmed=True,
+                )
+            with self.assertRaises(TypeError):
+                clear_ops_halt(  # type: ignore[call-arg]
+                    adapter,
+                    approval_reason="missing-auth-context",
+                    manual_approval_confirmed=True,
+                )
+
+            # 2. Missing ARFEZ_ADMIN_TOKEN fails closed even in development / DEV_UNAUTHENTICATED
+            with self.assertRaises(PermissionError):
+                issue_halt_clear_auth_context(
+                    authorization_header=f"Bearer {admin_tok}",
+                    actor_id="owner",
+                    approval_ticket_id="INC-1",
+                    security_config=no_admin_cfg,
+                )
+
+            # 3. READER / OPERATOR / missing header tokens cannot mint OpsAuthContext
+            for bad_hdr in (None, "", "Basic abc", f"Bearer {rd_tok}", f"Bearer {op_tok}", "Bearer wrong"):
+                with self.assertRaises(PermissionError):
+                    issue_halt_clear_auth_context(
+                        authorization_header=bad_hdr,
+                        actor_id="attacker",
+                        approval_ticket_id="INC-2",
+                        security_config=sec_cfg,
+                    )
+
+            # 4. Forged OpsAuthContext (fake role or forged HMAC) fails closed
+            forged = OpsAuthContext(
+                actor_id="attacker",
+                role="ADMIN",
+                approval_ticket_id="INC-FAKE",
+                issued_at_utc=t0.isoformat(),
+                verification_hmac="0" * 64,
+            )
+            with self.assertRaises(PermissionError):
+                clear_ops_halt(
+                    adapter,
+                    auth_context=forged,
+                    approval_reason="forged",
+                    manual_approval_confirmed=True,
+                    security_config=sec_cfg,
+                )
+            # Also non-OpsAuthContext object rejected
+            with self.assertRaises(PermissionError):
+                clear_ops_halt(
+                    adapter,
+                    auth_context={"role": "ADMIN"},  # type: ignore[arg-type]
+                    approval_reason="dict-spoof",
+                    manual_approval_confirmed=True,
+                    security_config=sec_cfg,
+                )
+            self.assertTrue(get_ops_halt_state(adapter)["halted"])
+
+            # 5. Valid ADMIN token clears halt; hash chain verifies; tampering is detected
+            valid_ctx = issue_halt_clear_auth_context(
+                authorization_header=f"Bearer {admin_tok}",
+                actor_id="admin@arfez.local",
+                approval_ticket_id="INC-REAL-9",
+                security_config=sec_cfg,
+                now_utc=t0,
+            )
+            # Even valid OpsAuthContext rejected if server admin_token is removed
+            with self.assertRaises(PermissionError):
+                clear_ops_halt(
+                    adapter,
+                    auth_context=valid_ctx,
+                    approval_reason="no-secret",
+                    manual_approval_confirmed=True,
+                    security_config=no_admin_cfg,
+                )
+            cleared = clear_ops_halt(
+                adapter,
+                auth_context=valid_ctx,
+                approval_reason="Approved after audit",
+                manual_approval_confirmed=True,
+                security_config=sec_cfg,
+                now_utc=t0 + timedelta(seconds=5),
+            )
+            self.assertFalse(cleared["halted"])
+            chain_ok = verify_ops_halt_audit_chain(adapter)
+            self.assertTrue(chain_ok["ok"])
+            self.assertEqual(chain_ok["event_count"], 2)
+
+            # Tampering with persisted audit record breaks chain verification
+            adapter.conn.execute("UPDATE ops_halt_audit SET reason = 'TAMPERED' WHERE event_type = 'HALT_CLEARED'")
+            adapter.conn.commit()
+            chain_bad = verify_ops_halt_audit_chain(adapter)
+            self.assertFalse(chain_bad["ok"])
+            self.assertEqual(chain_bad["reason"], "RECORD_HASH_MISMATCH")
+            adapter.close()
+
+    def test_round4_2_p0_2_worker_claim_then_halt_race_and_mid_handler_halt(self) -> None:
+        import tempfile
+        from backend.app.db.adapter import SQLiteAdapter
+        from backend.app.db.config import resolve_database_config
+        from backend.app.ops.watchdog import get_ops_halt_state, set_ops_halt
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td) / "r42_race.db")
+            cfg = resolve_database_config(env="development", sqlite_db_path=db_path)
+            adapter_a = SQLiteAdapter(cfg)
+            adapter_b = SQLiteAdapter(cfg)
+            sched = JobScheduler(adapter_a)
+            t0 = datetime(2026, 12, 23, 11, 0, tzinfo=timezone.utc)
+
+            # Case A: Worker A claims job, Worker B triggers global HALT before handler runs -> handler MUST NOT execute
+            sched.enqueue_one("race_pre", "UNIFIED_CYCLE_DRY_RUN", job_key="race:pre:1", payload={"snapshot": {"k": 1}}, now_utc=t0)
+            executed_a = []
+
+            class _ClaimThenHaltWorker(JobWorker):
+                def _claim_next(self, now: datetime):
+                    job = super()._claim_next(now)
+                    if job is not None:
+                        # Worker B triggers global HALT right after Worker A claimed the row
+                        set_ops_halt(adapter_b, reason="WORKER_B_HALT_AFTER_CLAIM", source="WATCHDOG_B", now_utc=now)
+                    return job
+
+            worker_a = _ClaimThenHaltWorker(
+                adapter_a,
+                {"UNIFIED_CYCLE_DRY_RUN": lambda _p: (executed_a.append(1) or {"status": "OK"})},
+                worker_id="worker-a",
+            )
+            out_a = worker_a.run_once(now_utc=t0)
+            self.assertEqual(out_a["status"], "ABORTED_BY_HALT")
+            self.assertEqual(out_a["db_status"], "ABORTED_BY_HALT")
+            self.assertFalse(out_a["handler_executed"])
+            self.assertEqual(executed_a, [])
+            row_a = adapter_a.conn.execute("SELECT status FROM job_runs WHERE job_key='race:pre:1'").fetchone()
+            self.assertEqual(row_a[0], "ABORTED_BY_HALT")
+            self.assertTrue(get_ops_halt_state(adapter_a)["halted"])
+
+            # Reset halt state directly in test DB to run Case B (isolated sub-scenario)
+            adapter_a.conn.execute("UPDATE ops_halt_state SET halted = 0, status = 'RUNNING' WHERE gate_id = 'GLOBAL'")
+            adapter_a.conn.commit()
+
+            # Case B: Mid-handler HALT by Worker B -> atomic _finish_success() MUST refuse SUCCEEDED and keep ABORTED_BY_HALT
+            sched.enqueue_one("race_mid", "UNIFIED_CYCLE_DRY_RUN", job_key="race:mid:1", payload={"snapshot": {"k": 2}}, now_utc=t0)
+            executed_b = []
+
+            def _mid_handler(_payload):
+                executed_b.append(1)
+                res_h = set_ops_halt(adapter_b, reason="WORKER_B_MID_HANDLER_HALT", source="WATCHDOG_B", now_utc=t0)
+                self.assertGreaterEqual(res_h["aborted_running_jobs"], 1)
+                return {"status": "OK", "computed": True}
+
+            worker_mid = JobWorker(adapter_a, {"UNIFIED_CYCLE_DRY_RUN": _mid_handler}, worker_id="worker-mid")
+            out_mid = worker_mid.run_once(now_utc=t0)
+            self.assertEqual(executed_b, [1])
+            self.assertEqual(out_mid["status"], "ABORTED_BY_HALT")
+            self.assertEqual(out_mid["db_status"], "ABORTED_BY_HALT")
+            row_b = adapter_a.conn.execute("SELECT status FROM job_runs WHERE job_key='race:mid:1'").fetchone()
+            self.assertEqual(row_b[0], "ABORTED_BY_HALT")
+
+            # Case C: Mid-handler exception during concurrent HALT -> ABORTED_BY_HALT (never re-queued PENDING)
+            adapter_a.conn.execute("UPDATE ops_halt_state SET halted = 0, status = 'RUNNING' WHERE gate_id = 'GLOBAL'")
+            adapter_a.conn.commit()
+            sched.enqueue_one("race_exc", "UNIFIED_CYCLE_DRY_RUN", job_key="race:exc:1", payload={"snapshot": {"k": 3}}, now_utc=t0)
+
+            def _exc_handler(_payload):
+                set_ops_halt(adapter_b, reason="WORKER_B_EXC_HALT", source="WATCHDOG_B", now_utc=t0)
+                raise RuntimeError("interrupted")
+
+            worker_exc = JobWorker(adapter_a, {"UNIFIED_CYCLE_DRY_RUN": _exc_handler}, worker_id="worker-exc")
+            out_exc = worker_exc.run_once(now_utc=t0)
+            self.assertEqual(out_exc["status"], "ABORTED_BY_HALT")
+            row_c = adapter_a.conn.execute("SELECT status FROM job_runs WHERE job_key='race:exc:1'").fetchone()
+            self.assertEqual(row_c[0], "ABORTED_BY_HALT")
+
+            # Case D: Fresh adapter restart still observes HALT
+            adapter_restart = SQLiteAdapter(cfg)
+            self.assertTrue(get_ops_halt_state(adapter_restart)["halted"])
+            adapter_restart.close()
+            adapter_b.close()
+            adapter_a.close()
 
 
 if __name__ == "__main__":
