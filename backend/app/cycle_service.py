@@ -270,6 +270,20 @@ class UnifiedCycleService:
                     # Fail-closed quarantine signal into SellEngine
                     raw_md["quality_status"] = "INVALID"
 
+                # Normalize timezone of available_at before calling read-only arfez_repo SellEngine
+                raw_avail = raw_md.get("available_at")
+                if isinstance(raw_avail, str) and raw_avail.strip():
+                    try:
+                        norm_dt = datetime.fromisoformat(raw_avail.strip().replace("Z", "+00:00"))
+                        if norm_dt.tzinfo is None:
+                            raw_md["available_at"] = None  # Force fail-closed PIT_AVAILABLE_AT_MISSING on naive timestamp
+                        else:
+                            raw_md["available_at"] = norm_dt.astimezone(timezone.utc).isoformat()
+                    except ValueError:
+                        raw_md["available_at"] = None
+                elif isinstance(raw_avail, datetime):
+                    raw_md["available_at"] = None if raw_avail.tzinfo is None else raw_avail.astimezone(timezone.utc).isoformat()
+
                 sat_decision = self._sell_engine.evaluate(pos, raw_md, effective_ks_state, eval_dt)
                 sat_dict = _sat_decision_to_dict(sat_decision)
 

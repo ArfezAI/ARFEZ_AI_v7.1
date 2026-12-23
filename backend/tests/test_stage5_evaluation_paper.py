@@ -108,13 +108,19 @@ class TestStage5EvaluationAndPaperGate(unittest.TestCase):
         self.assertEqual(code1, 200)
         self.assertEqual(code2, 200)
         self.assertEqual(w1["walk_forward_sha256"], w2["walk_forward_sha256"])
-        self.assertTrue(w1["lookahead_free"])
+        self.assertFalse(w1["lookahead_free"])
+        self.assertFalse(w1["spec_compliant_189_63"])
+        self.assertIn("retrained_per_fold", w1["lookahead_failure_reasons"])
+        self.assertIn("purged_and_embargoed", w1["lookahead_failure_reasons"])
+        self.assertIn("pit_check_passed", w1["lookahead_failure_reasons"])
+        self.assertIn("survivorship_verified", w1["lookahead_failure_reasons"])
+        self.assertIn("newey_west_hac", w1["statistics"])
         self.assertEqual(w1["fold_count"], 2)
         for f in w1["folds"]:
             self.assertLess(f["is_end"], f["oos_start"])
         self.assertEqual(w1["lo_compatibility"]["odr_11_status"], "OWNER_DECISION_REQUIRED")
 
-        code_short, _ = self._post("/api/evaluation/walk-forward", {"observations": obs[:20], "is_window": 126, "oos_window": 63})
+        code_short, _ = self._post("/api/evaluation/walk-forward", {"observations": obs[:20], "is_window": 189, "oos_window": 63})
         self.assertEqual(code_short, 400)
 
     def test_persistent_paper_signal_idempotency_and_odr02_lock(self) -> None:

@@ -1,8 +1,14 @@
 """ARFEZ AI v7.1 — SnapshotAssembler connecting providers, DataSanityGuard & CanonicalSnapshot."""
 from __future__ import annotations
 
+import sys
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+
+_ARFEZ_ROOT = str(Path(__file__).resolve().parents[2] / "arfez_repo")
+if _ARFEZ_ROOT not in sys.path:
+    sys.path.insert(0, _ARFEZ_ROOT)
 
 from arfez.core.data_sanity_guard import DataSanityGuard, SanityCheckResult
 from backend.app.contracts import (

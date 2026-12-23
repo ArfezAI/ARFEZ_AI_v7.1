@@ -462,6 +462,7 @@ class SQLitePortfolioRepository:
                 "backend/migrations/0001_arfez_v71_postgres_schema.sql",
                 "backend/migrations/0002_arfez_v71_postgres_parity_and_indexes.sql",
                 "backend/migrations/0003_arfez_v71_jobs_and_ops.sql",
+                "backend/migrations/0004_arfez_v71_pit_universe_and_bars.sql",
             ],
             "position_count": len(positions),
             "positions": positions,

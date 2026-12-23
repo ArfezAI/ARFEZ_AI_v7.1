@@ -226,6 +226,103 @@ class TestClosureK1AndK3(unittest.TestCase):
         self.assertIn("parent_fill_id", joined_sql)
         self.assertIn("FILL_ADJUSTMENT", all_params)
 
+    def test_postgres_repository_corrected_branch_unit_contract(self) -> None:
+        """Unit test on fake cursor covering the CORRECTED branch (NOT a live PostgreSQL 15+ test)."""
+        executed: List[Tuple[str, Any]] = []
+
+        class _FakeCursor:
+            def __init__(self, responses: List[Any]) -> None:
+                self._responses = list(responses)
+                self.rowcount = 1
+
+            def execute(self, sql: str, params: Any = None) -> None:
+                executed.append((sql, params))
+
+            def fetchone(self) -> Any:
+                return self._responses.pop(0) if self._responses else None
+
+            def __enter__(self) -> "_FakeCursor":
+                return self
+
+            def __exit__(self, *_args: Any) -> bool:
+                return False
+
+        class _FakeConn:
+            def __init__(self, responses: List[Any]) -> None:
+                self._cur = _FakeCursor(responses)
+
+            def cursor(self) -> _FakeCursor:
+                return self._cur
+
+        class _FakeAdapter:
+            backend = "postgres"
+            config = DatabaseRuntimeConfig(
+                env="test",
+                backend="postgres",
+                database_url="postgresql://user@localhost:5432/test",
+                sqlite_path=None,
+                connect_timeout_sec=5,
+                pool_min_size=1,
+                pool_max_size=2,
+            )
+
+            def __init__(self, responses: List[Any]) -> None:
+                self._responses = responses
+
+            @contextmanager
+            def transaction(self):
+                yield _FakeConn(self._responses)
+
+        # Original fill: 4 @ 120.0, comm 1.0 -> cash_delta=479.0, pnl_delta=79.0 (entry=100.0)
+        # Position currently has 6 left of 10, realized_pnl=79.0
+        # OrderIntent intended=10, already_filled=4, status=PARTIALLY_FILLED, last_seq=1
+        # CORRECTED fill: 6 @ 125.0, comm 2.0 -> new_cash=748.0 (delta=+269.0), new_pnl=148.0 (delta=+69.0), delta_qty=+2
+        corr_adapter = _FakeAdapter(
+            [
+                None,
+                ("AAPL", 100.0, 6, 10, 90.0, "TRIM_25", 79.0),
+                (10, 4, "PARTIALLY_FILLED", 1),
+                ("int-c1", "pos-c1", "TRIM_50", "PARTIAL", 4, 4, 479.0, 79.0),
+                None,
+            ]
+        )
+        repo = PostgresPortfolioRepository(corr_adapter, auto_migrate=False)  # type: ignore[arg-type]
+        from arfez.core.rotation_engine import RotationEngine
+        from arfez.core.sell_engine import SellEngine
+
+        cfg = self.svc._bundle.raw
+        out = repo.apply_fill(
+            {
+                "fill_event": {
+                    "fill_id": "fill-corr-1",
+                    "parent_fill_id": "fill-orig-c1",
+                    "order_intent_id": "int-c1",
+                    "position_id": "pos-c1",
+                    "symbol": "AAPL",
+                    "action": "TRIM_50",
+                    "fill_status": "CORRECTED",
+                    "fill_qty": 6,
+                    "fill_price": 125.0,
+                    "commission": 2.0,
+                    "broker_event_seq": 2,
+                },
+                "now_utc": "2026-12-21T16:25:00Z",
+            },
+            sell_engine=SellEngine(cfg),
+            rot_engine=RotationEngine(cfg),
+        )
+        self.assertEqual(out["status"], "FILL_ADJUSTMENT_APPLIED")
+        self.assertTrue(out["reconciliation_required"])
+        self.assertEqual(out["position"]["current_quantity"], 4)
+        self.assertAlmostEqual(out["cash_delta_recorded"], 269.0, places=6)
+        self.assertAlmostEqual(out["position"]["realized_pnl"], 148.0, places=6)
+        joined_sql = "\n".join(s for s, _ in executed)
+        all_params = [p for _, params in executed if params for p in params]
+        self.assertIn("pg_advisory_xact_lock", joined_sql)
+        self.assertIn("FILL_ADJUSTMENT", all_params)
+        self.assertIn("CORRECTED", all_params)
+
+
 
 class TestClosureK4Security(unittest.TestCase):
     def test_shadow_mode_fails_closed_without_tokens(self) -> None:

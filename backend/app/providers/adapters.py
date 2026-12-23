@@ -23,10 +23,15 @@ from backend.app.providers.base import (
     _default_opener,
     fetch_json_with_backoff,
 )
+from backend.app.providers.schemas import (
+    epoch_to_utc_iso,
+    parse_sec_companyfacts_pit,
+    parse_yahoo_chart_history,
+)
 
 
 def _epoch_to_utc_iso(ts: int | float) -> str:
-    return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat()
+    return epoch_to_utc_iso(ts)
 
 
 class SecEdgarProvider(DataProvider):
@@ -78,14 +83,56 @@ class SecEdgarProvider(DataProvider):
             f_date = str(filing_dates[idx])
             if f_date > asof_date:
                 continue  # Strict PIT filter: ignore filings after asof_date
-            acc = acceptance_dates[idx] if idx < len(acceptance_dates) else f"{f_date}T23:59:59Z"
-            filings.append({"form": forms[idx], "filing_date": f_date, "acceptance_utc": str(acc)})
+            acc = acceptance_dates[idx] if idx < len(acceptance_dates) else ""
+            if kwargs.get("strict_acceptance", False) and not acc:
+                continue
+            filings.append(
+                {
+                    "form": forms[idx],
+                    "filing_date": f_date,
+                    "acceptance_utc": str(acc) if acc else f"{f_date}T23:59:59Z",
+                }
+            )
         return ProviderResult(
             self.provider_name,
             sym,
             asof_date,
             ProviderStatus.OK,
             metadata={"cik": padded, "entity_name": data.get("name"), "pit_filings_count": len(filings), "filings": filings[:10]},
+            http_status=http_code,
+            attempts=attempts,
+        )
+
+    def fetch_companyfacts(self, symbol: str, asof_date: str, *, cik: str) -> ProviderResult:
+        """Fetch SEC EDGAR XBRL companyfacts strictly filtered by filed <= asof_date."""
+        sym = symbol.strip().upper()
+        configured, reason = self.is_configured()
+        if not configured:
+            return ProviderResult(self.provider_name, sym, asof_date, ProviderStatus.DATA_UNAVAILABLE, error_detail=reason)
+        if not str(cik).strip().isdigit():
+            return ProviderResult(
+                self.provider_name,
+                sym,
+                asof_date,
+                ProviderStatus.DATA_UNAVAILABLE,
+                error_detail="Numeric SEC CIK required (not provided)",
+            )
+        padded = str(cik).strip().zfill(10)
+        url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{padded}.json"
+        status, data, http_code, attempts, err = fetch_json_with_backoff(
+            url,
+            headers={"User-Agent": self._user_agent, "Accept": "application/json"},
+            opener=self._opener,
+        )
+        if status != ProviderStatus.OK or not data:
+            return ProviderResult(self.provider_name, sym, asof_date, status, http_status=http_code, attempts=attempts, error_detail=err)
+        facts = parse_sec_companyfacts_pit(data, sym, asof_date, source=self.provider_name)
+        return ProviderResult(
+            self.provider_name,
+            sym,
+            asof_date,
+            ProviderStatus.OK,
+            metadata={"cik": padded, "fact_count": len(facts), "facts": facts},
             http_status=http_code,
             attempts=attempts,
         )
@@ -147,7 +194,9 @@ class OhlcvProvider(DataProvider):
                 return ProviderResult(self.provider_name, sym, asof_date, ProviderStatus.DATA_UNAVAILABLE, http_status=http_code, attempts=attempts, error_detail="No bar <= asof_date")
 
             bar_iso = _epoch_to_utc_iso(timestamps[chosen_idx])
-            now_iso = max(bar_iso, datetime.now(timezone.utc).isoformat())
+            # Deterministic PIT availability for historical reproducibility:
+            # use exchange bar timestamp rather than wall-clock now() when backfilling.
+            avail_iso = bar_iso
             records: List[CanonicalMarketRecord] = [
                 CanonicalMarketRecord(
                     symbol=sym,
@@ -157,7 +206,7 @@ class OhlcvProvider(DataProvider):
                     value=float(closes[chosen_idx]),
                     asof_date=asof_date,
                     published_at=bar_iso,
-                    available_at=now_iso,
+                    available_at=avail_iso,
                     revision_no=1,
                     source=self.provider_name,
                     data_type=DataType.DIRECT,
@@ -174,7 +223,7 @@ class OhlcvProvider(DataProvider):
                         value=float(adj_list[chosen_idx]),
                         asof_date=asof_date,
                         published_at=bar_iso,
-                        available_at=now_iso,
+                        available_at=avail_iso,
                         revision_no=1,
                         source=self.provider_name,
                         data_type=DataType.DIRECT,
@@ -187,7 +236,54 @@ class OhlcvProvider(DataProvider):
                 asof_date,
                 ProviderStatus.OK,
                 records=tuple(records),
-                metadata={"bar_utc": bar_iso, "exchange": meta.get("exchangeName")},
+                metadata={
+                    "bar_utc": bar_iso,
+                    "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
+                    "exchange": meta.get("exchangeName"),
+                },
+                http_status=http_code,
+                attempts=attempts,
+            )
+        except (KeyError, IndexError, TypeError, ValueError, ContractValidationError) as exc:
+            return ProviderResult(self.provider_name, sym, asof_date, ProviderStatus.ERROR, http_status=http_code, attempts=attempts, error_detail=str(exc))
+
+    def fetch_history(self, symbol: str, asof_date: str, **kwargs: Any) -> ProviderResult:
+        """Fetch full historical OHLCV bars and split/dividend events strictly <= asof_date."""
+        sym = symbol.strip().upper()
+        configured, reason = self.is_configured()
+        if not configured:
+            return ProviderResult(self.provider_name, sym, asof_date, ProviderStatus.DATA_UNAVAILABLE, error_detail=reason)
+
+        query = str(kwargs.get("query_params") or "").strip()
+        url = f"{self._base_url.rstrip('/')}/{sym}" + (f"?{query}" if query else "")
+        status, data, http_code, attempts, err = fetch_json_with_backoff(
+            url,
+            headers={"Accept": "application/json", "User-Agent": "ARFEZ-Research/7.1"},
+            max_retries=self._max_retries,
+            opener=self._opener,
+        )
+        if status != ProviderStatus.OK or not data:
+            return ProviderResult(self.provider_name, sym, asof_date, status, http_status=http_code, attempts=attempts, error_detail=err)
+        try:
+            bars, actions, meta = parse_yahoo_chart_history(
+                data,
+                symbol=sym,
+                asof_date=asof_date,
+                source=self.provider_name,
+                retrieved_at_utc=kwargs.get("retrieved_at_utc"),
+            )
+            return ProviderResult(
+                self.provider_name,
+                sym,
+                asof_date,
+                ProviderStatus.OK,
+                metadata={
+                    **meta,
+                    "bar_count": len(bars),
+                    "corporate_action_count": len(actions),
+                    "bars": [b.to_dict() for b in bars],
+                    "corporate_actions": [a.to_dict() for a in actions],
+                },
                 http_status=http_code,
                 attempts=attempts,
             )

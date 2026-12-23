@@ -182,9 +182,24 @@ class EvaluationAndPaperService:
     def run_walk_forward(
         self,
         observations: Sequence[Dict[str, Any]],
-        is_window: int = 126,
+        is_window: int = 189,
         oos_window: int = 63,
+        *,
+        label_horizon_bars: int = 1,
+        n_trials: int = 1,
+        bootstrap_n: int = 2000,
+        universe_status: str = "LIMITED_DATA",
     ) -> Dict[str, Any]:
+        from backend.app.validation.statistics import (
+            compute_autocorrelations,
+            evaluate_statistical_suite,
+        )
+        from backend.app.validation.walk_forward import (
+            SPEC_OOS_WINDOW,
+            SPEC_IS_WINDOW,
+            compute_lookahead_audit,
+        )
+
         if is_window <= 0 or oos_window <= 0:
             raise ValueError("is_window and oos_window must be positive")
         if len(observations) < is_window + oos_window:
@@ -192,9 +207,17 @@ class EvaluationAndPaperService:
                 f"Insufficient observations ({len(observations)}) for is_window={is_window} + oos_window={oos_window}"
             )
 
+        raw_dates = [str(x.get("date") or "") for x in observations]
+        chronological_strict = all(bool(d) for d in raw_dates) and len(raw_dates) == len(set(raw_dates))
         ordered = sorted(observations, key=lambda x: str(x["date"]))
         returns = [float(x["strategy_return"]) for x in ordered]
         dates = [str(x["date"]) for x in ordered]
+
+        # Check whether caller actually provided PIT timestamps on observations
+        pit_present_all = all(
+            x.get("available_at") not in (None, "") and x.get("published_at") not in (None, "")
+            for x in ordered
+        )
 
         folds: List[Dict[str, Any]] = []
         oos_concat: List[float] = []
@@ -221,19 +244,39 @@ class EvaluationAndPaperService:
 
         agg_sharpe = _annualized_sharpe(oos_concat)
         years_t = len(oos_concat) / 252.0
+        autocorr = compute_autocorrelations(oos_concat)
         lo_compat = analyze_12m_oos_sharpe_compatibility(
             sharpe_hat=agg_sharpe,
             years_T=max(years_t, 1e-6),
+            autocorr_lags=autocorr,
             n_obs=len(oos_concat),
         )
+        stats = evaluate_statistical_suite(
+            oos_concat,
+            n_trials=n_trials,
+            n_boot=bootstrap_n,
+            purge_bars=label_horizon_bars,
+        )
+        audit = compute_lookahead_audit(
+            pit_check_passed=pit_present_all,
+            chronological_strict=chronological_strict,
+            purged_and_embargoed=False,  # Legacy precomputed series has no per-row label_end_time purge proof
+            retrained_per_fold=False,  # Legacy mode does not invoke FoldStrategy fit()/predict()
+            survivorship_verified=(universe_status.upper() == "SURVIVORSHIP_FREE"),
+        )
         out = {
+            "is_window": is_window,
+            "oos_window": oos_window,
+            "spec_compliant_189_63": (is_window == SPEC_IS_WINDOW and oos_window == SPEC_OOS_WINDOW),
             "fold_count": len(folds),
             "oos_observation_count": len(oos_concat),
             "oos_sharpe_annualized": round(agg_sharpe, 4),
             "oos_max_drawdown": round(_max_drawdown(oos_concat), 4),
             "lo_compatibility": lo_compat,
+            "statistics": stats,
             "folds": folds,
-            "lookahead_free": True,
+            "retrained_per_fold": False,
+            **audit,
             "live_execution_allowed": False,
         }
         canonical = json.dumps(out, sort_keys=True, ensure_ascii=False)

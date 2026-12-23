@@ -379,9 +379,19 @@ class ArfezStage1Service:
         obs = payload.get("observations", [])
         if not isinstance(obs, list):
             raise ValueError("observations must be a list")
-        is_w = int(payload.get("is_window", 126))
+        is_w = int(payload.get("is_window", 189))
         oos_w = int(payload.get("oos_window", 63))
-        return self._require_evaluation().run_walk_forward(obs, is_window=is_w, oos_window=oos_w)
+        horizon = int(payload.get("label_horizon_bars", 1))
+        n_trials = int(payload.get("n_trials", 1))
+        u_status = str(payload.get("universe_status", "LIMITED_DATA"))
+        return self._require_evaluation().run_walk_forward(
+            obs,
+            is_window=is_w,
+            oos_window=oos_w,
+            label_horizon_bars=horizon,
+            n_trials=n_trials,
+            universe_status=u_status,
+        )
 
     def record_paper_signal(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self._require_evaluation().record_paper_signal(payload)
