@@ -1,7 +1,7 @@
 {
   "schema_version": "ARFEZ_V7.1_VERIFICATION_EVIDENCE_V1",
   "command": "python3 -m tests.run_all_tests",
-  "timestamp_utc": "2026-12-23T11:27:01.036434+00:00",
+  "timestamp_utc": "2026-12-23T11:32:59.260301+00:00",
   "environment": {
     "python_version": "3.11.2",
     "implementation": "CPython",
@@ -15,7 +15,7 @@
     "passed": 104,
     "known_odr_variance": 1,
     "unexpected_failed": 0,
-    "total_duration_ms": 183.63,
+    "total_duration_ms": 131.76,
     "execution_scope": "LOCAL_PYTHON_3_11_SQLITE_MOCK_SIMULATION",
     "deferred_external_scope": [
       "Live broker order routing (LIVE_EXECUTION_ALLOWED=False)",
@@ -32,7 +32,7 @@
       "passed": 46,
       "known_odr_variance": 1,
       "unexpected_failed": 0,
-      "duration_ms": 74.11,
+      "duration_ms": 40.93,
       "known_variances": [
         {
           "test": "test_asymmetric_tpsl_disabled_preserves_v621_outputs",
@@ -49,7 +49,7 @@
       "passed": 5,
       "known_odr_variance": 0,
       "unexpected_failed": 0,
-      "duration_ms": 16.68,
+      "duration_ms": 13.73,
       "known_variances": [],
       "failures": []
     },
@@ -60,7 +60,7 @@
       "passed": 40,
       "known_odr_variance": 0,
       "unexpected_failed": 0,
-      "duration_ms": 23.14,
+      "duration_ms": 18.9,
       "known_variances": [],
       "failures": []
     },
@@ -71,7 +71,7 @@
       "passed": 13,
       "known_odr_variance": 0,
       "unexpected_failed": 0,
-      "duration_ms": 11.75,
+      "duration_ms": 10.2,
       "known_variances": [],
       "failures": []
     }

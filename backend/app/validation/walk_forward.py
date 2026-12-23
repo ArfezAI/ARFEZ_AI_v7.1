@@ -1,9 +1,23 @@
-"""ARFEZ AI v7.1 — P1-1..P1-4 & P1-8 Walk-Forward Engine (189 IS / 63 OOS, Real Embargo, Panel Support, Verified Retraining & Strict PIT)."""
+"""ARFEZ AI v7.1 — P1-1..P1-4 & P1-8 Walk-Forward Engine (Round 4 P0-1/P0-2/P0-3 Hardened).
+
+Enforces:
+  - Strict separation of train features, train labels, OOS causal features, and isolated eval labels.
+  - predict() receives ONLY allowlisted flat scalar causal features (zero realized returns/labels).
+  - predict() must emit causal positions/signals/weights; returning 'net_return' fails closed.
+  - Realized returns are multiplied strictly in the post-prediction evaluation phase by the runner.
+  - Retraining verification never trusts fingerprint change alone; requires inspectable finite
+    numeric learned parameters, determinism, dual-perturbation parameter & prediction sensitivity,
+    and cross-fold parameter change. Unsupported strategies fail closed as UNVERIFIED.
+  - Survivorship verification recomputes canonical SHA-256 over dataset_rows and checks trusted
+    provider attestation (never accepts bare strings or caller self-attested 'VERIFIED').
+"""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
+import random
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -33,6 +47,80 @@ SPEC_IS_WINDOW = 189  # 9 months * 21 trading days (thresholds.yaml WALK_FORWARD
 SPEC_OOS_WINDOW = 63  # 3 months * 21 trading days (thresholds.yaml WALK_FORWARD_OOS_MONTHS: 3)
 SPEC_MIN_OOS_FOLDS = 4  # >= 12 months total OOS (252 trading days)
 
+# Explicit, auditable allowlist of causal fields permitted in OOS predict() inputs.
+ALLOWED_PREDICT_FEATURE_FIELDS: frozenset[str] = frozenset(
+    {
+        "date",
+        "asof_date",
+        "bar_date",
+        "symbol",
+        "security_id",
+        "decision_time",
+        "available_at",
+        "published_at",
+        "retrieved_at",
+        "revision_no",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "adv_usd_20d",
+        "spread_pct",
+        "spread_bps",
+        "market_cap_usd",
+        "arfez_score",
+        "regime",
+        "sector",
+        "momentum_20d",
+        "vol_20d",
+        "atr_14",
+    }
+)
+
+# Explicit denylist of realized returns, labels, targets, and future-derived fields.
+FORBIDDEN_TARGET_AND_FUTURE_FIELDS: frozenset[str] = frozenset(
+    {
+        "raw_return",
+        "strategy_return",
+        "total_return",
+        "return",
+        "forward_return",
+        "next_return",
+        "future_return",
+        "realized_return",
+        "target",
+        "label",
+        "y",
+        "label_end_date",
+        "label_end_time",
+        "net_return",
+        "gross_return",
+        "outcome",
+        "next_close",
+        "future_close",
+        "exit_price",
+        "fwd_ret",
+        "fwd_return",
+        "ret_1d",
+        "ret_5d",
+        "ret_20d",
+    }
+)
+
+_FORBIDDEN_KEY_PREFIXES = ("label_", "target_", "forward_", "future_", "realized_", "fwd_", "next_")
+_FORBIDDEN_PARAM_NAME_TOKENS = ("hash", "nonce", "fp", "fingerprint", "cutoff", "date", "counter", "uuid", "seed", "token", "timestamp")
+_FORBIDDEN_PRED_OUTPUT_KEYS = frozenset({"net_return", "gross_return", "realized_return", "raw_return", "total_return", "forward_return"})
+
+
+def _is_forbidden_field(key: str) -> bool:
+    lk = key.strip().lower()
+    return lk in FORBIDDEN_TARGET_AND_FUTURE_FIELDS or lk.startswith(_FORBIDDEN_KEY_PREFIXES)
+
+
+def _is_scalar(val: Any) -> bool:
+    return val is None or isinstance(val, (str, int, float, bool))
+
 
 def _row_date(row: Dict[str, Any]) -> str:
     return str(row.get("date") or row.get("asof_date") or "").strip()
@@ -48,6 +136,177 @@ def _sha256_canonical(obj: Any) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _resolve_feature_allowlist(feature_fields: Optional[Sequence[str]]) -> frozenset[str]:
+    if feature_fields is None:
+        return ALLOWED_PREDICT_FEATURE_FIELDS
+    resolved: Set[str] = {"date", "asof_date", "symbol", "security_id", "decision_time", "available_at"}
+    for f in feature_fields:
+        fname = str(f).strip()
+        if not fname:
+            continue
+        if _is_forbidden_field(fname):
+            raise LookaheadError(f"FORBIDDEN_FEATURE_FIELD_REQUESTED:{fname}")
+        if fname not in ALLOWED_PREDICT_FEATURE_FIELDS:
+            raise LookaheadError(f"UNALLOWLISTED_FEATURE_FIELD_REQUESTED:{fname}")
+        resolved.add(fname)
+    return frozenset(resolved)
+
+
+def _build_isolated_oos_view(
+    test_rows: Sequence[Dict[str, Any]],
+    *,
+    allowlist: frozenset[str],
+    target_field: str = "raw_return",
+    reject_unknown_fields: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str], List[str]]:
+    """Strictly separate causal OOS feature view from isolated realized evaluation labels.
+
+    Returns:
+      (oos_features, eval_labels, stripped_forbidden_fields, dropped_unknown_fields)
+    """
+    oos_features: List[Dict[str, Any]] = []
+    eval_labels: List[Dict[str, Any]] = []
+    stripped_forbidden: Set[str] = set()
+    dropped_unknown: Set[str] = set()
+
+    for r in test_rows:
+        feat: Dict[str, Any] = {}
+        for k, v in r.items():
+            if _is_forbidden_field(k):
+                stripped_forbidden.add(str(k))
+                continue
+            if k not in allowlist:
+                dropped_unknown.add(str(k))
+                if reject_unknown_fields:
+                    raise LookaheadError(f"UNKNOWN_OOS_FIELD_REJECTED:{k}")
+                continue
+            # Block nested containers inside allowlisted keys (prevents hidden future payloads)
+            if not _is_scalar(v):
+                dropped_unknown.add(f"{k}:non_scalar")
+                if reject_unknown_fields:
+                    raise LookaheadError(f"NON_SCALAR_OOS_FEATURE_REJECTED:{k}")
+                continue
+            feat[k] = v
+
+        # Isolate realized return for runner-side post-prediction evaluation ONLY.
+        raw_target = r.get(target_field)
+        if raw_target is None:
+            for alt in ("raw_return", "total_return", "strategy_return"):
+                if r.get(alt) is not None:
+                    raw_target = r.get(alt)
+                    break
+        realized_ret = float(raw_target) if raw_target is not None else 0.0
+        oos_features.append(feat)
+        eval_labels.append(
+            {
+                "date": _row_date(r),
+                "entity": _row_entity_key(r),
+                "realized_return": realized_ret,
+                "has_realized_return": raw_target is not None,
+            }
+        )
+    return oos_features, eval_labels, sorted(stripped_forbidden), sorted(dropped_unknown)
+
+
+def _split_train_features_and_labels(
+    train_rows: Sequence[Dict[str, Any]],
+    *,
+    allowlist: frozenset[str],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Build explicit deep-copied separated train_features and train_labels audit views."""
+    feats: List[Dict[str, Any]] = []
+    labels: List[Dict[str, Any]] = []
+    for r in train_rows:
+        f_row = {k: v for k, v in r.items() if k in allowlist and _is_scalar(v)}
+        l_row = {k: v for k, v in r.items() if _is_forbidden_field(k)}
+        feats.append(f_row)
+        labels.append(l_row)
+    return feats, labels
+
+
+def _validate_and_score_predictions(
+    preds: Sequence[Dict[str, Any]],
+    oos_features: Sequence[Dict[str, Any]],
+    eval_labels: Sequence[Dict[str, Any]],
+    *,
+    fold_num: int,
+) -> Tuple[List[str], List[float], List[float]]:
+    """Fail-closed validation of causal strategy outputs and isolated realized-return scoring."""
+    if len(preds) != len(oos_features):
+        raise ValueError(
+            f"Fold {fold_num} predict() returned {len(preds)} rows for {len(oos_features)} feature inputs"
+        )
+    date_buckets: Dict[str, List[float]] = defaultdict(list)
+    positions_vec: List[float] = []
+    for p, feat, lbl in zip(preds, oos_features, eval_labels):
+        if not isinstance(p, dict):
+            raise LookaheadError(f"Fold {fold_num} predict() output item must be a dict")
+        bad_keys = [k for k in p.keys() if str(k).lower() in _FORBIDDEN_PRED_OUTPUT_KEYS]
+        if bad_keys:
+            raise LookaheadError(
+                f"STRATEGY_RETURNED_REALIZED_RETURN_FORBIDDEN: fold={fold_num} keys={sorted(bad_keys)}"
+            )
+        p_date = str(p.get("date") or feat.get("date") or feat.get("asof_date") or "").strip()
+        if p_date != lbl["date"]:
+            raise LookaheadError(f"Fold {fold_num} predict() date mismatch: got={p_date} expected={lbl['date']}")
+
+        raw_pos = None
+        for key in ("position", "signal", "weight"):
+            if key in p and p[key] is not None:
+                raw_pos = p[key]
+                break
+        if raw_pos is None:
+            raise LookaheadError(
+                f"Fold {fold_num} predict() must emit causal 'position', 'signal', or 'weight' (never realized 'net_return')"
+            )
+        if isinstance(raw_pos, bool) or not isinstance(raw_pos, (int, float)) or not math.isfinite(float(raw_pos)):
+            raise LookaheadError(f"Fold {fold_num} predict() position must be a finite number, got {raw_pos!r}")
+        pos = float(raw_pos)
+        if pos < -1.0 or pos > 1.0:
+            raise LookaheadError(f"Fold {fold_num} predict() position out of [-1.0, 1.0] bounds: {pos}")
+        if not lbl["has_realized_return"]:
+            raise ValueError(f"Fold {fold_num} evaluation label missing realized return for {lbl['date']}:{lbl['entity']}")
+
+        positions_vec.append(pos)
+        # Runner computes realized return STRICTLY after predict() completes.
+        date_buckets[lbl["date"]].append(pos * float(lbl["realized_return"]))
+
+    fold_oos_dates = sorted(date_buckets.keys())
+    fold_rets = [sum(date_buckets[d]) / len(date_buckets[d]) for d in fold_oos_dates]
+    return fold_oos_dates, fold_rets, positions_vec
+
+
+def _validate_learned_parameters(raw_params: Any) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """Validate structured finite numeric learned model parameters (reject hashes/nonces/strings/dates)."""
+    if raw_params is None:
+        return False, None, "PARAMS_NOT_EXPOSED_UNVERIFIED"
+    if not isinstance(raw_params, dict) or len(raw_params) == 0:
+        return False, None, "PARAMS_EMPTY_OR_INVALID"
+    clean: Dict[str, Any] = {}
+    for k, v in raw_params.items():
+        ks = str(k).strip()
+        lk = ks.lower()
+        if not ks or any(tok in lk for tok in _FORBIDDEN_PARAM_NAME_TOKENS):
+            return False, None, f"PARAMS_DISALLOWED_KEY:{ks}"
+        if isinstance(v, bool):
+            return False, None, f"PARAMS_BOOL_NOT_ALLOWED:{ks}"
+        if isinstance(v, (int, float)):
+            fv = float(v)
+            if not math.isfinite(fv):
+                return False, None, f"PARAMS_NON_FINITE:{ks}"
+            clean[ks] = round(fv, 12)
+        elif isinstance(v, list) and len(v) > 0:
+            nums: List[float] = []
+            for item in v:
+                if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(float(item)):
+                    return False, None, f"PARAMS_LIST_NON_NUMERIC:{ks}"
+                nums.append(round(float(item), 12))
+            clean[ks] = nums
+        else:
+            return False, None, f"PARAMS_NON_NUMERIC_VALUE:{ks}"
+    return True, clean, "OK"
+
+
 _PERTURB_TARGET_FIELDS = (
     "raw_return",
     "strategy_return",
@@ -61,24 +320,32 @@ _PERTURB_TARGET_FIELDS = (
 )
 
 
-def _perturb_train_rows(train_rows: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], bool]:
-    """Deterministically perturb numeric target/return fields while keeping dates identical.
+def _perturb_train_rows(
+    train_rows: Sequence[Dict[str, Any]],
+    *,
+    mode: str,
+    seed: int,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Deterministically perturb numeric target/return fields using non-trivial scale+shift modes.
 
-    Returns (perturbed_rows, signal_changed).
+    mode='SCALE_SHIFT_POS': preserves sign of positive mean (defeats naive `mean < 0` detectors).
+    mode='INVERT_SHIFT': reverses target distribution (must change real learned predictions).
     """
+    rng = random.Random(seed)
+    scale = (1.25 + rng.random() * 0.35) if mode == "SCALE_SHIFT_POS" else -(1.10 + rng.random() * 0.35)
+    shift = (0.0015 + rng.random() * 0.0020) if mode == "SCALE_SHIFT_POS" else -(0.0025 + rng.random() * 0.0030)
     perturbed: List[Dict[str, Any]] = []
     changed = False
     for row in train_rows:
-        nr = dict(row)
+        nr = copy.deepcopy(row)
         for field in _PERTURB_TARGET_FIELDS:
             val = nr.get(field)
             if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
                 fval = float(val)
                 if field == "close":
-                    new_val = fval * 0.5 + 1.0
+                    new_val = (fval * 1.13 + 2.5) if mode == "SCALE_SHIFT_POS" else (fval * 0.55 - 1.0)
                 else:
-                    # Negate (and shift if exact zero so zero-only targets still change)
-                    new_val = -fval if abs(fval) > 1e-12 else 0.01
+                    new_val = fval * scale + shift
                 if new_val != fval:
                     nr[field] = new_val
                     changed = True
@@ -172,14 +439,7 @@ class PurgedEmbargoSplitter:
         self.mode = mode
 
     def split(self, rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Split observations by unique trading dates while keeping cross-sectional panel rows intact.
-
-        Enforces:
-          1. Pre-OOS label purging: removes IS rows whose label_end_date/time >= oos_start_date
-             (or within label_horizon_bars before oos_start when label_end is absent).
-          2. Post-OOS embargo: removes any training row whose trading date falls inside
-             (prior_oos_end_idx, prior_oos_end_idx + embargo_bars] for every prior fold.
-        """
+        """Split observations by unique trading dates while keeping cross-sectional panel rows intact."""
         if not rows:
             raise ValueError("Cannot split empty observation list")
 
@@ -208,14 +468,13 @@ class PurgedEmbargoSplitter:
             raw_is_start = 0 if self.mode == "expanding" else start
             raw_is_end = start + self.is_window
             oos_start_idx = raw_is_end
-            oos_end_idx = oos_start_idx + self.oos_window  # exclusive
+            oos_end_idx = oos_start_idx + self.oos_window
 
             is_dates = unique_dates[raw_is_start:raw_is_end]
             oos_dates = unique_dates[oos_start_idx:oos_end_idx]
             oos_start_date = oos_dates[0]
             oos_end_date = oos_dates[-1]
 
-            # Build deterministic sorted rows for IS & OOS (keeping panel entities together per date)
             raw_is_slice: List[Dict[str, Any]] = []
             for d in is_dates:
                 raw_is_slice.extend(sorted(by_date[d], key=_row_entity_key))
@@ -223,7 +482,6 @@ class PurgedEmbargoSplitter:
             for d in oos_dates:
                 oos_slice.extend(sorted(by_date[d], key=_row_entity_key))
 
-            # Fallback purge date cutoff when label_end_date/time is absent
             fallback_purge_cutoff_idx = max(0, oos_start_idx - max(self.label_horizon_bars, 0))
 
             purged_is: List[Dict[str, Any]] = []
@@ -235,13 +493,11 @@ class PurgedEmbargoSplitter:
                 r_date = _row_date(r)
                 r_idx = date_to_idx[r_date]
 
-                # 1. Post-OOS embargo enforcement against all prior OOS folds
                 if r_date in prior_embargoed_dates:
                     embargo_removed_count += 1
                     embargo_removed_dates.add(r_date)
                     continue
 
-                # 2. Pre-OOS label purging
                 lbl_end = r.get("label_end_date") or r.get("label_end_time")
                 if lbl_end is not None:
                     if str(lbl_end)[:10] >= oos_start_date:
@@ -253,11 +509,9 @@ class PurgedEmbargoSplitter:
 
                 purged_is.append(r)
 
-            # Compute this fold's post-OOS embargoed dates: (oos_end_idx - 1, oos_end_idx - 1 + embargo_bars]
             this_fold_embargo_end = min(n_dates, oos_end_idx + self.embargo_bars)
             this_fold_embargo_dates = unique_dates[oos_end_idx:this_fold_embargo_end]
 
-            # Strict post-filter overlap & embargo verification
             overlap_free = True
             embargo_free = True
             for r in purged_is:
@@ -297,7 +551,7 @@ class PurgedEmbargoSplitter:
 
 
 class WalkForwardRunner:
-    """Executes PIT-enforced, panel-safe, fold-retrained walk-forward + benchmarks + HAC/DSR/PBO/FDR/bootstrap."""
+    """Executes PIT-enforced, OOS-isolated, parameter-verified walk-forward validation."""
 
     def __init__(self, splitter: Optional[PurgedEmbargoSplitter] = None) -> None:
         self.splitter = splitter or PurgedEmbargoSplitter()
@@ -307,8 +561,13 @@ class WalkForwardRunner:
         rows: Sequence[Dict[str, Any]],
         *,
         strategy_factory: Optional[Callable[[], FoldStrategy]] = None,
+        feature_fields: Optional[Sequence[str]] = None,
+        reject_unknown_oos_fields: bool = False,
+        target_field: str = "raw_return",
         universe_status: str = "LIMITED_DATA",
         survivorship_evidence: Optional[Dict[str, Any]] = None,
+        membership_rows: Optional[Sequence[Dict[str, Any]]] = None,
+        trusted_provider_registry: Optional[Dict[str, str]] = None,
         spy_returns: Optional[Sequence[Dict[str, Any]]] = None,
         universe_bars_by_date: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         n_trials: Optional[int] = None,
@@ -327,6 +586,8 @@ class WalkForwardRunner:
             raise PITViolationError("PIT_ENFORCEMENT_CANNOT_BE_DISABLED")
         if not precomputed_mode and strategy_factory is None:
             raise ValueError("strategy_factory is required unless precomputed_mode=True")
+
+        allowlist = _resolve_feature_allowlist(feature_fields)
 
         # Chronological strict check: valid non-empty dates & zero duplicate (date, entity) keys
         seen_keys: Set[Tuple[str, str]] = set()
@@ -356,14 +617,20 @@ class WalkForwardRunner:
 
         seen_instances: List[FoldStrategy] = []
         fold_fingerprints: List[str] = []
+        fold_param_hashes: List[str] = []
         all_fresh_instances = True
         all_fingerprints_valid = True
         all_train_hashes_distinct = True
+        all_params_valid = True
         all_deterministic_repeat = True
-        all_data_sensitive = True
+        all_params_sensitive_pos = True
+        all_params_sensitive_inv = True
+        all_preds_sensitive = True
         all_perturbable = True
         seen_train_hashes: Set[str] = set()
 
+        stripped_forbidden_all: Set[str] = set()
+        dropped_unknown_all: Set[str] = set()
         fold_summaries: List[Dict[str, Any]] = []
         oos_concat: List[float] = []
         oos_dates_agg: List[str] = []
@@ -382,13 +649,9 @@ class WalkForwardRunner:
             oos_start_str = str(f["oos_start"])
             oos_cut_dt = datetime.fromisoformat(f"{oos_start_str}T00:00:00+00:00")
 
-            # Strict PIT check on both FIT and PREDICT slices (mandatory decision_time on PREDICT)
+            # Strict PIT check on both FIT and PREDICT slices
             try:
-                verify_slice_pit(
-                    train_rows,
-                    cutoff_decision_time=oos_cut_dt,
-                    stage="FIT",
-                )
+                verify_slice_pit(train_rows, cutoff_decision_time=oos_cut_dt, stage="FIT")
             except PITViolationError as exc:
                 pit_all_passed = False
                 pit_violations.append(f"fold_{f['fold']}_FIT:{exc}")
@@ -415,8 +678,10 @@ class WalkForwardRunner:
                 all_train_hashes_distinct = False
             seen_train_hashes.add(train_slice_sha)
 
+            # Separate train features/labels (audit view) and OOS features / isolated eval labels
+            train_feats_sep, train_labels_sep = _split_train_features_and_labels(train_rows, allowlist=allowlist)
+
             if precomputed_mode:
-                # Legacy replay mode (no FoldStrategy fit/predict) — aggregate equal-weighted per date for panels
                 date_buckets: Dict[str, List[float]] = defaultdict(list)
                 for r in test_rows:
                     ret_val = float(r["strategy_return"] if "strategy_return" in r else r["raw_return"])
@@ -426,12 +691,27 @@ class WalkForwardRunner:
                 fp_str = "PRECOMPUTED_REPLAY_NO_RETRAIN"
                 inst_fresh = False
                 fp_valid = False
+                params_valid = False
+                params_reason = "PRECOMPUTED_REPLAY"
                 det_repeat_ok = False
-                data_sens_ok = False
-                probe_status = "PRECOMPUTED_REPLAY"
+                sens_pos_ok = False
+                sens_inv_ok = False
+                preds_sens_ok = False
+                probe_status = "UNVERIFIED_PRECOMPUTED_REPLAY"
                 inst_hash = None
+                oos_stripped: List[str] = []
+                oos_dropped: List[str] = []
             else:
                 assert strategy_factory is not None
+                oos_features, eval_labels, oos_stripped, oos_dropped = _build_isolated_oos_view(
+                    test_rows,
+                    allowlist=allowlist,
+                    target_field=target_field,
+                    reject_unknown_fields=reject_unknown_oos_fields,
+                )
+                stripped_forbidden_all.update(oos_stripped)
+                dropped_unknown_all.update(oos_dropped)
+
                 strategy = strategy_factory()
                 inst_fresh = all(strategy is not prev for prev in seen_instances)
                 if not inst_fresh:
@@ -442,10 +722,11 @@ class WalkForwardRunner:
                 ).hexdigest()[:16]
 
                 is_cutoff_date = str(f["is_end"])
-                strategy.fit(train_rows, is_cutoff_date=is_cutoff_date)
-                for tr in train_rows:
+                train_copy = copy.deepcopy(train_rows)
+                for tr in train_copy:
                     if _row_date(tr) >= oos_start_str:
                         raise LookaheadError(f"Fold {f['fold']} fit() received OOS date >= {oos_start_str}")
+                strategy.fit(train_copy, is_cutoff_date=is_cutoff_date)
 
                 raw_fp = strategy.get_artifact_fingerprint()
                 fp_str = str(raw_fp).strip() if raw_fp is not None else ""
@@ -454,55 +735,94 @@ class WalkForwardRunner:
                     all_fingerprints_valid = False
                 fold_fingerprints.append(fp_str)
 
-                preds = strategy.predict(test_rows)
-                if len(preds) != len(test_rows):
-                    raise ValueError(
-                        f"Fold {f['fold']} predict() returned {len(preds)} rows for {len(test_rows)} inputs"
-                    )
+                # Validate structured finite numeric learned parameters (never trust fingerprint alone)
+                raw_params = strategy.get_learned_parameters() if hasattr(strategy, "get_learned_parameters") else None
+                params_valid, clean_params, params_reason = _validate_learned_parameters(raw_params)
+                if not params_valid:
+                    all_params_valid = False
+                else:
+                    fold_param_hashes.append(_sha256_canonical(clean_params))
 
-                # Empirical Probe 1: Determinism / Repeatability on identical train_rows
-                # Catches random nonces, counters, UUIDs, and non-deterministic fake fingerprints.
+                # Call predict() STRICTLY with isolated allowlisted OOS features (zero future returns/labels!)
+                preds = strategy.predict(copy.deepcopy(oos_features))
+                fold_oos_dates, fold_rets, positions_vec = _validate_and_score_predictions(
+                    preds,
+                    oos_features,
+                    eval_labels,
+                    fold_num=f["fold"],
+                )
+
+                # Probe 1: Determinism / Repeatability on fresh instance (parameters + predictions)
                 s_repeat = strategy_factory()
                 if s_repeat is strategy:
                     det_repeat_ok = False
                     all_fresh_instances = False
                 else:
-                    s_repeat.fit(train_rows, is_cutoff_date=is_cutoff_date)
-                    fp_repeat = str(s_repeat.get_artifact_fingerprint() or "").strip()
-                    preds_repeat = s_repeat.predict(test_rows)
-                    det_repeat_ok = (fp_repeat == fp_str) and (preds_repeat == preds)
+                    s_repeat.fit(copy.deepcopy(train_rows), is_cutoff_date=is_cutoff_date)
+                    p_rep_ok, p_rep_clean, _ = _validate_learned_parameters(
+                        s_repeat.get_learned_parameters() if hasattr(s_repeat, "get_learned_parameters") else None
+                    )
+                    preds_rep = s_repeat.predict(copy.deepcopy(oos_features))
+                    _, _, pos_rep = _validate_and_score_predictions(
+                        preds_rep, oos_features, eval_labels, fold_num=f["fold"]
+                    )
+                    det_repeat_ok = (
+                        params_valid
+                        and p_rep_ok
+                        and (p_rep_clean == clean_params)
+                        and (pos_rep == positions_vec)
+                    )
                 if not det_repeat_ok:
                     all_deterministic_repeat = False
 
-                # Empirical Probe 2: Data/Label Sensitivity on perturbed train_rows (dates unchanged)
-                # Catches no-op fit() and date-only/cutoff-only fake fingerprints.
-                perturbed_train, has_signal = _perturb_train_rows(train_rows)
-                if not has_signal:
+                # Probe 2: Dual non-trivial target perturbations (positive-preserving & sign-inverting)
+                pert_pos, has_sig_pos = _perturb_train_rows(train_rows, mode="SCALE_SHIFT_POS", seed=seed + f["fold"] * 17)
+                pert_inv, has_sig_inv = _perturb_train_rows(train_rows, mode="INVERT_SHIFT", seed=seed + f["fold"] * 31)
+                if not (has_sig_pos and has_sig_inv):
                     all_perturbable = False
-                    data_sens_ok = False
-                    probe_status = "PROBE_INCONCLUSIVE_NO_PERTURBABLE_SIGNAL"
+                    sens_pos_ok = False
+                    sens_inv_ok = False
+                    preds_sens_ok = False
+                    probe_status = "UNVERIFIED_NO_PERTURBABLE_SIGNAL"
+                elif not params_valid:
+                    sens_pos_ok = False
+                    sens_inv_ok = False
+                    preds_sens_ok = False
+                    probe_status = "UNVERIFIED"
                 else:
-                    s_pert = strategy_factory()
-                    if s_pert is strategy:
-                        data_sens_ok = False
+                    s_pos = strategy_factory()
+                    s_inv = strategy_factory()
+                    if s_pos is strategy or s_inv is strategy or s_pos is s_inv:
+                        sens_pos_ok = False
+                        sens_inv_ok = False
+                        preds_sens_ok = False
                         all_fresh_instances = False
                         probe_status = "FAILED_SINGLETON_INSTANCE"
                     else:
-                        s_pert.fit(perturbed_train, is_cutoff_date=is_cutoff_date)
-                        fp_pert = str(s_pert.get_artifact_fingerprint() or "").strip()
-                        preds_pert = s_pert.predict(test_rows)
-                        data_sens_ok = (fp_pert != fp_str) or (preds_pert != preds)
-                        probe_status = "PASSED" if (det_repeat_ok and data_sens_ok) else "FAILED_SENSITIVITY_OR_REPEATABILITY"
-                if not data_sens_ok:
-                    all_data_sensitive = False
+                        s_pos.fit(pert_pos, is_cutoff_date=is_cutoff_date)
+                        ok_p, clean_pos, _ = _validate_learned_parameters(s_pos.get_learned_parameters())
+                        sens_pos_ok = ok_p and (clean_pos != clean_params)
 
-                # Aggregate panel predictions by date (equal-weighted) for portfolio-level daily return series
-                date_buckets = defaultdict(list)
-                for r, p in zip(test_rows, preds):
-                    p_date = str(p.get("date") or _row_date(r))
-                    date_buckets[p_date].append(float(p["net_return"]))
-                fold_oos_dates = sorted(date_buckets.keys())
-                fold_rets = [sum(date_buckets[d]) / len(date_buckets[d]) for d in fold_oos_dates]
+                        s_inv.fit(pert_inv, is_cutoff_date=is_cutoff_date)
+                        ok_i, clean_inv, _ = _validate_learned_parameters(s_inv.get_learned_parameters())
+                        preds_inv = s_inv.predict(copy.deepcopy(oos_features))
+                        _, _, pos_inv = _validate_and_score_predictions(
+                            preds_inv, oos_features, eval_labels, fold_num=f["fold"]
+                        )
+                        sens_inv_ok = ok_i and (clean_inv != clean_params) and (clean_inv != clean_pos)
+                        # Real target-trained models MUST alter OOS predictions when training labels invert
+                        preds_sens_ok = pos_inv != positions_vec
+                        probe_status = (
+                            "VERIFIED"
+                            if (det_repeat_ok and sens_pos_ok and sens_inv_ok and preds_sens_ok)
+                            else "UNVERIFIED_FAILED_PARAM_OR_PRED_PROBE"
+                        )
+                if not sens_pos_ok:
+                    all_params_sensitive_pos = False
+                if not sens_inv_ok:
+                    all_params_sensitive_inv = False
+                if not preds_sens_ok:
+                    all_preds_sensitive = False
 
             oos_concat.extend(fold_rets)
             oos_dates_agg.extend(fold_oos_dates)
@@ -515,8 +835,12 @@ class WalkForwardRunner:
                     "oos_start": f["oos_start"],
                     "oos_end": f["oos_end"],
                     "train_count": len(train_rows),
+                    "train_feature_count": len(train_feats_sep),
+                    "train_label_count": len(train_labels_sep),
                     "oos_count": len(test_rows),
                     "oos_unique_dates": len(fold_oos_dates),
+                    "oos_stripped_forbidden_fields": oos_stripped,
+                    "oos_dropped_unknown_fields": oos_dropped,
                     "purged_count": f["purged_count"],
                     "embargo_bars_after_oos": f["embargo_bars_after_oos"],
                     "embargo_removed_count": f["embargo_removed_count"],
@@ -528,34 +852,48 @@ class WalkForwardRunner:
                     "train_slice_sha256": train_slice_sha,
                     "train_state_sha256": fp_str,
                     "fingerprint_valid": fp_valid,
+                    "learned_params_valid": params_valid,
+                    "learned_params_reason": params_reason,
                     "deterministic_repeat_ok": det_repeat_ok,
-                    "data_sensitive_ok": data_sens_ok,
+                    "params_sensitive_pos_ok": sens_pos_ok,
+                    "params_sensitive_inv_ok": sens_inv_ok,
+                    "preds_sensitive_inv_ok": preds_sens_ok,
                     "retrain_probe_status": probe_status,
                     "oos_sharpe": round(_annualized_sharpe(fold_rets), 4),
                     "oos_max_dd": round(_max_drawdown(fold_rets), 4),
                 }
             )
 
-        # Evidence-based retraining verification (never hardcoded True)
+        # Evidence-based retraining verification (fingerprint NEVER sufficient alone)
         if precomputed_mode:
             retrained_verified = False
+            retrain_verification_status = "UNVERIFIED"
             proof_strength = "NONE_PRECOMPUTED_REPLAY"
+            distinct_params_ok = False
         else:
-            distinct_fp_ok = (len(folds) == 1) or (len(set(fold_fingerprints)) > 1)
+            distinct_params_ok = (len(folds) == 1 and all_params_valid) or (
+                all_params_valid and len(set(fold_param_hashes)) > 1
+            )
             retrained_verified = (
                 all_fresh_instances
                 and all_fingerprints_valid
                 and all_train_hashes_distinct
-                and distinct_fp_ok
+                and all_params_valid
+                and distinct_params_ok
                 and all_deterministic_repeat
                 and all_perturbable
-                and all_data_sensitive
+                and all_params_sensitive_pos
+                and all_params_sensitive_inv
+                and all_preds_sensitive
             )
-            proof_strength = "EMPIRICAL_REPEATABILITY_AND_PERTURBATION_PROBE"
+            retrain_verification_status = (
+                "VERIFIED_EMPIRICAL_PARAM_AND_PRED_PROBES" if retrained_verified else "UNVERIFIED"
+            )
+            proof_strength = (
+                "EMPIRICAL_PARAM_AND_PRED_PROBES" if retrained_verified else "UNVERIFIED"
+            )
 
-        # Honest purge+embargo verification: requires both pre-OOS purging AND real post-OOS embargo enforcement
         if precomputed_mode:
-            # Precomputed returns cannot prove underlying strategy labels had no overlap unless supplied per row
             has_label_bounds = all(
                 (r.get("label_end_date") or r.get("label_end_time")) is not None for r in ordered
             )
@@ -613,9 +951,15 @@ class WalkForwardRunner:
                 equal_weight_result=eqw_res,
             )
 
+        all_dates = sorted({_row_date(r) for r in ordered if _row_date(r)})
+        actual_range = [all_dates[0], all_dates[-1]] if all_dates else None
         survivorship_audit = verify_survivorship_evidence(
             universe_status=universe_status,
             survivorship_evidence=survivorship_evidence,
+            dataset_rows=ordered,
+            membership_rows=membership_rows,
+            actual_date_range=actual_range,
+            trusted_provider_registry=trusted_provider_registry,
         )
         audit = compute_lookahead_audit(
             pit_check_passed=pit_all_passed,
@@ -636,6 +980,9 @@ class WalkForwardRunner:
             "panel_entity_count": len(entity_ids),
             "spec_compliant_189_63": spec_compliant,
             "min_oos_folds_met": len(fold_summaries) >= SPEC_MIN_OOS_FOLDS,
+            "predict_feature_allowlist": sorted(allowlist),
+            "oos_stripped_forbidden_fields": sorted(stripped_forbidden_all),
+            "oos_dropped_unknown_fields": sorted(dropped_unknown_all),
             "universe_status": universe_status.upper(),
             "survivorship_audit": survivorship_audit,
             "fold_count": len(fold_summaries),
@@ -648,15 +995,27 @@ class WalkForwardRunner:
             "folds": fold_summaries,
             "pit_violations": pit_violations,
             "retrained_per_fold": retrained_verified,
+            "retrain_verification_status": retrain_verification_status,
             "retrain_evidence": {
                 "proof_strength": proof_strength,
+                "status": retrain_verification_status,
                 "all_fresh_instances": all_fresh_instances,
                 "all_fingerprints_valid": all_fingerprints_valid,
                 "all_train_hashes_distinct": all_train_hashes_distinct,
+                "all_params_valid": (not precomputed_mode) and all_params_valid,
+                "distinct_params_across_folds": (not precomputed_mode) and distinct_params_ok,
                 "all_deterministic_repeat": (not precomputed_mode) and all_deterministic_repeat,
                 "all_perturbable": (not precomputed_mode) and all_perturbable,
-                "all_data_sensitive": (not precomputed_mode) and all_data_sensitive,
+                "all_params_sensitive_pos": (not precomputed_mode) and all_params_sensitive_pos,
+                "all_params_sensitive_inv": (not precomputed_mode) and all_params_sensitive_inv,
+                "all_preds_sensitive": (not precomputed_mode) and all_preds_sensitive,
                 "unique_fingerprint_count": len(set(fold_fingerprints)),
+                "unique_param_hash_count": len(set(fold_param_hashes)),
+                "proof_limitation": (
+                    "Empirical black-box parameter and dual-perturbation checks block no-op, hash-only, "
+                    "constant-prediction, and naive sign-detector strategies, but are not cryptographic "
+                    "attestation against a maliciously sandbox-evading in-process Python adversary."
+                ),
             },
             **audit,
             "live_execution_allowed": False,

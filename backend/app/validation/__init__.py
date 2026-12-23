@@ -20,6 +20,9 @@ from backend.app.validation.pit_contract_checks import (
 from backend.app.validation.pit_dataset import (
     PitDataset,
     PitDatasetBuilder,
+    compute_dataset_canonical_sha256,
+    compute_dataset_date_range,
+    sign_survivorship_attestation,
     verify_survivorship_evidence,
 )
 from backend.app.validation.pit_enforcer import (
@@ -40,6 +43,8 @@ from backend.app.validation.strategy_protocol import (
     LookaheadError,
 )
 from backend.app.validation.walk_forward import (
+    ALLOWED_PREDICT_FEATURE_FIELDS,
+    FORBIDDEN_TARGET_AND_FUTURE_FIELDS,
     PurgedEmbargoSplitter,
     WalkForwardRunner,
     compute_lookahead_audit,
@@ -52,10 +57,15 @@ __all__ = [
     "select_latest_pit_revision",
     "PitDataset",
     "PitDatasetBuilder",
+    "compute_dataset_canonical_sha256",
+    "compute_dataset_date_range",
+    "sign_survivorship_attestation",
     "verify_survivorship_evidence",
     "verify_slice_pit",
     "run_canary_leakage_probe",
     "FoldStrategy",
+    "ALLOWED_PREDICT_FEATURE_FIELDS",
+    "FORBIDDEN_TARGET_AND_FUTURE_FIELDS",
     "PurgedEmbargoSplitter",
     "WalkForwardRunner",
     "compute_lookahead_audit",

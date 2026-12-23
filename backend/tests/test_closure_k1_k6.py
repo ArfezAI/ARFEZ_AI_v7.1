@@ -9,7 +9,7 @@ from __future__ import annotations
 import sys
 import unittest
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, List, Tuple
 
@@ -435,6 +435,94 @@ class TestClosureK6Ops(unittest.TestCase):
         bad_locks = dict(locks)
         bad_locks["LIVE_EXECUTION_ALLOWED"] = True
         self.assertFalse(check_security_locks(bad_locks)["ok"])
+
+    def test_round4_p0_4_persistent_watchdog_halt_blocks_jobs_restart_and_requires_manual_clear(self) -> None:
+        import tempfile
+        from backend.app.db.adapter import SQLiteAdapter
+        from backend.app.db.config import resolve_database_config
+        from backend.app.ops.watchdog import clear_ops_halt, get_ops_halt_state
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td) / "ops_halt_test.db")
+            cfg = resolve_database_config(env="development", sqlite_db_path=db_path)
+            adapter1 = SQLiteAdapter(cfg)
+            sched1 = JobScheduler(adapter1)
+            t0 = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+
+            # 1. Handler returning DEGRADED_HALT JSON MUST NOT be marked SUCCEEDED and MUST persist global HALT
+            sched1.enqueue_one("wd_halt", "WATCHDOG_INTEGRITY_CHECK", job_key="wd:halt:1", now_utc=t0)
+            sched1.enqueue_one("cycle_after", "UNIFIED_CYCLE_DRY_RUN", job_key="cycle:after:1", payload={"snapshot": {"x": 1}}, now_utc=t0)
+            w1 = JobWorker(
+                adapter1,
+                {
+                    "WATCHDOG_INTEGRITY_CHECK": lambda _p: {"status": "DEGRADED_HALT", "locks_check": {"ok": False}},
+                    "UNIFIED_CYCLE_DRY_RUN": lambda _p: {"status": "OK"},
+                },
+            )
+            out1 = w1.run_once(now_utc=t0)
+            self.assertEqual(out1["status"], "HALTED")
+            self.assertEqual(out1["db_status"], "FAILED")
+            row = adapter1.conn.execute("SELECT status FROM job_runs WHERE job_key='wd:halt:1'").fetchone()
+            self.assertEqual(row[0], "FAILED")
+            self.assertTrue(get_ops_halt_state(adapter1)["halted"])
+
+            # 2. Subsequent analysis job MUST be refused (never claimed or executed)
+            out2 = w1.run_once(now_utc=t0)
+            self.assertEqual(out2["status"], "HALTED")
+            row_after = adapter1.conn.execute("SELECT status, attempts FROM job_runs WHERE job_key='cycle:after:1'").fetchone()
+            self.assertEqual(row_after[0], "PENDING")
+            self.assertEqual(row_after[1], 0)
+            adapter1.close()
+
+            # 3. Simulated process restart: fresh adapter MUST still observe persistent DEGRADED_HALT
+            adapter2 = SQLiteAdapter(cfg)
+            self.assertTrue(get_ops_halt_state(adapter2)["halted"])
+            w2 = JobWorker(adapter2, {"UNIFIED_CYCLE_DRY_RUN": lambda _p: {"status": "OK"}})
+            self.assertEqual(w2.run_once(now_utc=t0)["status"], "HALTED")
+
+            # 4. Unauthorized/unconfirmed clear attempts MUST fail closed
+            with self.assertRaises(PermissionError):
+                clear_ops_halt(adapter2, approved_by="bot", approval_reason="auto", actor_role="ADMIN", manual_approval_confirmed=False)
+            with self.assertRaises(PermissionError):
+                clear_ops_halt(adapter2, approved_by="op", approval_reason="try", actor_role="OPERATOR", manual_approval_confirmed=True)
+            self.assertTrue(get_ops_halt_state(adapter2)["halted"])
+
+            # 5. Authorized manual approval clears HALT and records audit trail
+            cleared = clear_ops_halt(
+                adapter2,
+                approved_by="owner@arfez.local",
+                approval_reason="Verified locks restored",
+                actor_role="PROJECT_OWNER",
+                manual_approval_confirmed=True,
+                now_utc=t0,
+            )
+            self.assertFalse(cleared["halted"])
+            self.assertFalse(get_ops_halt_state(adapter2)["halted"])
+
+            # 6. After authorized manual clear, queued job resumes; then watchdog exception fails closed with persistent HALT & FAILED
+            sched2 = JobScheduler(adapter2)
+            sched2.enqueue_one("wd_boom", "WATCHDOG_INTEGRITY_CHECK", job_key="wd:boom:1", now_utc=t0 + timedelta(seconds=1))
+            w_boom = JobWorker(
+                adapter2,
+                {
+                    "UNIFIED_CYCLE_DRY_RUN": lambda _p: {"status": "OK"},
+                    "WATCHDOG_INTEGRITY_CHECK": lambda _p: (_ for _ in ()).throw(RuntimeError("WATCHDOG_CRASH")),
+                },
+            )
+            out_resume = w_boom.run_once(now_utc=t0 + timedelta(seconds=2))
+            self.assertEqual(out_resume["status"], "SUCCEEDED")
+            self.assertEqual(out_resume["job_key"], "cycle:after:1")
+
+            out_boom = w_boom.run_once(now_utc=t0 + timedelta(seconds=2))
+            self.assertEqual(out_boom["status"], "HALTED")
+            self.assertEqual(out_boom["db_status"], "FAILED")
+            self.assertEqual(out_boom["job_key"], "wd:boom:1")
+            self.assertTrue(get_ops_halt_state(adapter2)["halted"])
+            audit_rows = adapter2.conn.execute("SELECT event_type FROM ops_halt_audit ORDER BY created_at_utc ASC").fetchall()
+            event_types = [r[0] for r in audit_rows]
+            self.assertEqual(event_types.count("HALT_TRIGGERED"), 2)
+            self.assertEqual(event_types.count("HALT_CLEARED"), 1)
+            adapter2.close()
 
 
 if __name__ == "__main__":

@@ -21,7 +21,13 @@ from backend.app.validation.benchmarks import (
 )
 from backend.app.validation.cost_simulator import CostSimulator
 from backend.app.validation.pit_contract_checks import PITViolationError
-from backend.app.validation.pit_dataset import PitDatasetBuilder, verify_survivorship_evidence
+from backend.app.validation.pit_dataset import (
+    PitDatasetBuilder,
+    compute_dataset_canonical_sha256,
+    compute_dataset_date_range,
+    sign_survivorship_attestation,
+    verify_survivorship_evidence,
+)
 from backend.app.validation.pit_enforcer import run_canary_leakage_probe, verify_slice_pit
 from backend.app.validation.statistics import (
     compute_cscv_pbo,
@@ -31,27 +37,52 @@ from backend.app.validation.statistics import (
     compute_newey_west_hac,
     evaluate_statistical_suite,
 )
-from backend.app.validation.strategy_protocol import FoldStrategy
+from backend.app.validation.strategy_protocol import FoldStrategy, LookaheadError
 from backend.app.validation.walk_forward import (
     PurgedEmbargoSplitter,
     WalkForwardRunner,
     compute_lookahead_audit,
 )
 
+_UNIT_TEST_PROVIDER_SECRET = "unit-test-only-hmac-key-not-production"
+_UNIT_TEST_REGISTRY = {"UNIT_TEST_SIGNED_ARCHIVE": _UNIT_TEST_PROVIDER_SECRET}
 
-def _verified_survivorship_fixture() -> Dict[str, Any]:
-    """Traceable unit-test fixture representing a verified survivorship-free export."""
+
+def _signed_survivorship_fixture(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Build a cryptographically signed unit-test survivorship fixture matching actual rows."""
+    ds_sha = compute_dataset_canonical_sha256(rows)
+    dr = compute_dataset_date_range(rows)
+    assert dr is not None
+    sig = sign_survivorship_attestation(
+        source="UNIT_TEST_SIGNED_ARCHIVE",
+        index_code="SP500",
+        date_range=dr,
+        membership_row_count=2,
+        corporate_action_row_count=1,
+        delisting_coverage_verified=True,
+        dataset_sha256=ds_sha,
+        signing_secret=_UNIT_TEST_PROVIDER_SECRET,
+    )
     return {
         "universe_status": "SURVIVORSHIP_FREE",
         "index_code": "SP500",
-        "source": "UNIT_TEST_VERIFIED_ARCHIVE",
-        "date_range": ["2024-01-02", "2025-05-15"],
-        "membership_row_count": 503,
+        "source": "UNIT_TEST_SIGNED_ARCHIVE",
+        "date_range": dr,
+        "membership_row_count": 2,
+        "corporate_action_row_count": 1,
         "delisting_coverage_verified": True,
         "corporate_actions_verified": True,
         "provider_verification_status": "VERIFIED",
-        "dataset_sha256": hashlib.sha256(b"sp500-verified-fixture-v1").hexdigest(),
+        "dataset_sha256": ds_sha,
+        "provider_attestation_signature": sig,
     }
+
+
+def _membership_fixture() -> List[Dict[str, Any]]:
+    return [
+        {"index_code": "SP500", "security_id": "SEC_A", "effective_from": "2020-01-01", "effective_to": None},
+        {"index_code": "SP500", "security_id": "SEC_B", "effective_from": "2020-01-01", "effective_to": None},
+    ]
 
 
 def _make_pit_series(
@@ -91,6 +122,8 @@ def _make_pit_series(
 
 
 class _MeanSignFoldStrategy(FoldStrategy):
+    """Deterministic causal reference strategy emitting learned position (+1/-1) with inspectable params."""
+
     def __init__(self) -> None:
         self.sign = 1.0
         self.fit_dates: List[str] = []
@@ -105,26 +138,30 @@ class _MeanSignFoldStrategy(FoldStrategy):
         self.mean_ret = sum(float(r["raw_return"]) for r in train_rows) / len(train_rows)
         self.sign = 1.0 if self.mean_ret >= 0 else -1.0
 
-    def predict(self, test_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        return [{"date": r["date"], "net_return": self.sign * float(r["raw_return"])} for r in test_rows]
+    def predict(self, test_features: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        # Causal only: never accesses realized returns from test_features
+        return [{"date": r["date"], "position": self.sign} for r in test_features]
 
     def get_artifact_fingerprint(self) -> str:
         return f"sign:{self.sign}:mean:{self.mean_ret:.8f}:n:{len(self.fit_dates)}:cut:{self.cutoff}"
+
+    def get_learned_parameters(self) -> Dict[str, Any]:
+        return {"mean_ret": self.mean_ret, "position_sign": self.sign}
 
 
 class _StaticFingerprintStrategy(FoldStrategy):
     def fit(self, train_rows: Sequence[Dict[str, Any]], *, is_cutoff_date: str) -> None:
         pass
 
-    def predict(self, test_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        return [{"date": r["date"], "net_return": float(r["raw_return"])} for r in test_rows]
+    def predict(self, test_features: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [{"date": r["date"], "position": 1.0} for r in test_features]
 
     def get_artifact_fingerprint(self) -> str:
         return "CONSTANT_MODEL_WEIGHTS_V1"
 
 
 class _CheatingCounterStrategy(FoldStrategy):
-    """Adversarial strategy: never reads train_rows, returns incrementing fake nonce."""
+    """Adversarial strategy: ignores train_rows, returns incrementing fake nonce."""
 
     _counter = 0
 
@@ -135,15 +172,15 @@ class _CheatingCounterStrategy(FoldStrategy):
     def fit(self, train_rows: Sequence[Dict[str, Any]], *, is_cutoff_date: str) -> None:
         pass
 
-    def predict(self, test_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        return [{"date": r["date"], "net_return": 0.001} for r in test_rows]
+    def predict(self, test_features: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [{"date": r["date"], "position": 0.5} for r in test_features]
 
     def get_artifact_fingerprint(self) -> str:
         return f"fake-nonce-{self._id}"
 
 
 class _DateOnlyNoOpStrategy(FoldStrategy):
-    """Adversarial strategy: ignores target values, hashes only is_cutoff_date (passes determinism, fails sensitivity)."""
+    """Adversarial strategy: ignores target values, hashes only is_cutoff_date."""
 
     def __init__(self) -> None:
         self.cutoff = ""
@@ -151,11 +188,81 @@ class _DateOnlyNoOpStrategy(FoldStrategy):
     def fit(self, train_rows: Sequence[Dict[str, Any]], *, is_cutoff_date: str) -> None:
         self.cutoff = is_cutoff_date
 
-    def predict(self, test_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        return [{"date": r["date"], "net_return": 0.001} for r in test_rows]
+    def predict(self, test_features: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [{"date": r["date"], "position": 0.5} for r in test_features]
 
     def get_artifact_fingerprint(self) -> str:
         return f"cutoff-only-{self.cutoff}"
+
+
+class _HashDataConstantPredStrategy(FoldStrategy):
+    """Round 3 PROBE_2A: hashes train_rows for fake fingerprint, constant prediction."""
+
+    def __init__(self) -> None:
+        self._fp = "UNFITTED"
+        self._fake_mean = 0.0
+
+    def fit(self, train_rows: Sequence[Dict[str, Any]], *, is_cutoff_date: str) -> None:
+        self._fp = hashlib.sha256(str([(r["date"], r["raw_return"]) for r in train_rows]).encode()).hexdigest()
+        self._fake_mean = sum(float(r["raw_return"]) for r in train_rows) / len(train_rows)
+
+    def predict(self, test_features: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [{"date": r["date"], "position": 0.25} for r in test_features]
+
+    def get_artifact_fingerprint(self) -> str:
+        return self._fp
+
+    def get_learned_parameters(self) -> Dict[str, Any]:
+        return {"mean_ret": self._fake_mean}
+
+
+class _PerturbDetectorStrategy(FoldStrategy):
+    """Round 3 PROBE_2B: checks mean < 0 to detect naive sign-flip perturbation."""
+
+    def __init__(self) -> None:
+        self._fp = "UNFITTED"
+        self._flag = 0.0
+
+    def fit(self, train_rows: Sequence[Dict[str, Any]], *, is_cutoff_date: str) -> None:
+        m = sum(float(r["raw_return"]) for r in train_rows) / len(train_rows)
+        self._flag = 1.0 if m < 0 else 0.0
+        self._fp = hashlib.sha256(f"{is_cutoff_date}:{self._flag}".encode()).hexdigest()
+
+    def predict(self, test_features: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [{"date": r["date"], "position": 0.25} for r in test_features]
+
+    def get_artifact_fingerprint(self) -> str:
+        return self._fp
+
+    def get_learned_parameters(self) -> Dict[str, Any]:
+        return {"regime_slope": self._flag}
+
+
+class _OosFieldProbeStrategy(FoldStrategy):
+    """Round 4 P0-1 adversary: attempts to read forbidden realized fields during predict()."""
+
+    def __init__(self, target_key: str, return_net: bool = False) -> None:
+        self.target_key = target_key
+        self.return_net = return_net
+        self.saw_key = False
+        self.mean_ret = 0.0
+
+    def fit(self, train_rows: Sequence[Dict[str, Any]], *, is_cutoff_date: str) -> None:
+        self.mean_ret = sum(float(r["raw_return"]) for r in train_rows) / len(train_rows)
+
+    def predict(self, test_features: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if any(self.target_key in r for r in test_features):
+            self.saw_key = True
+            raise AssertionError(f"OOS_LEAK_DETECTED: {self.target_key} exposed to predict()")
+        if self.return_net:
+            return [{"date": r["date"], "net_return": 0.05} for r in test_features]
+        return [{"date": r["date"], "position": 1.0 if self.mean_ret >= 0 else -1.0} for r in test_features]
+
+    def get_artifact_fingerprint(self) -> str:
+        return f"probe:{self.mean_ret:.8f}"
+
+    def get_learned_parameters(self) -> Dict[str, Any]:
+        return {"mean_ret": self.mean_ret}
 
 
 class TestP1WalkForwardAndPit(unittest.TestCase):
@@ -194,38 +301,34 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
         self.assertFalse(res_bare["lookahead_free"])
         self.assertIn("survivorship_verified", res_bare["lookahead_failure_reasons"])
 
-        # Complete verified survivorship evidence passes all 5 gates
+        # Complete signed & SHA-verified survivorship evidence passes all 5 gates
+        ev = _signed_survivorship_fixture(rows)
         res_sf = runner.run(
             rows,
             strategy_factory=_MeanSignFoldStrategy,
             universe_status="SURVIVORSHIP_FREE",
-            survivorship_evidence=_verified_survivorship_fixture(),
+            survivorship_evidence=ev,
+            membership_rows=_membership_fixture(),
+            trusted_provider_registry=_UNIT_TEST_REGISTRY,
             bootstrap_n=200,
         )
         self.assertTrue(res_sf["spec_compliant_189_63"])
         self.assertTrue(res_sf["min_oos_folds_met"])
         self.assertTrue(res_sf["retrained_per_fold"])
+        self.assertEqual(res_sf["retrain_verification_status"], "VERIFIED_EMPIRICAL_PARAM_AND_PRED_PROBES")
+        self.assertTrue(res_sf["retrain_evidence"]["all_params_valid"])
         self.assertTrue(res_sf["retrain_evidence"]["all_deterministic_repeat"])
-        self.assertTrue(res_sf["retrain_evidence"]["all_data_sensitive"])
-        self.assertEqual(res_sf["retrain_evidence"]["proof_strength"], "EMPIRICAL_REPEATABILITY_AND_PERTURBATION_PROBE")
+        self.assertTrue(res_sf["retrain_evidence"]["all_params_sensitive_pos"])
+        self.assertTrue(res_sf["retrain_evidence"]["all_params_sensitive_inv"])
+        self.assertTrue(res_sf["retrain_evidence"]["all_preds_sensitive"])
         self.assertTrue(res_sf["survivorship_audit"]["verified"])
+        self.assertTrue(res_sf["survivorship_audit"]["sha256_verified"])
+        self.assertTrue(res_sf["survivorship_audit"]["date_range_verified"])
+        self.assertTrue(res_sf["survivorship_audit"]["provider_signature_verified"])
         self.assertGreaterEqual(res_sf["total_embargo_rows_removed"], 30)
         self.assertTrue(res_sf["lookahead_free"])
         self.assertEqual(res_sf["lookahead_failure_reasons"], [])
         self.assertIsNotNone(res_sf["lo_compatibility"]["n_eff"])
-
-        # Unverified provider or missing delisting evidence fails closed
-        bad_ev = dict(_verified_survivorship_fixture(), delisting_coverage_verified=False, provider_verification_status="DATA_UNAVAILABLE")
-        res_bad_ev = runner.run(
-            rows,
-            strategy_factory=_MeanSignFoldStrategy,
-            universe_status="SURVIVORSHIP_FREE",
-            survivorship_evidence=bad_ev,
-            bootstrap_n=200,
-        )
-        self.assertFalse(res_bad_ev["survivorship_audit"]["verified"])
-        self.assertEqual(res_bad_ev["survivorship_audit"]["status"], "DATA_UNAVAILABLE")
-        self.assertFalse(res_bad_ev["lookahead_free"])
 
         # LIMITED_DATA flips lookahead_free False while tracking core_lookahead_free separately
         res_lim = runner.run(
@@ -237,6 +340,121 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
         self.assertFalse(res_lim["lookahead_free"])
         self.assertTrue(res_lim["lookahead_free_with_limited_universe"])
         self.assertIn("survivorship_verified", res_lim["lookahead_failure_reasons"])
+
+    def test_round4_p0_1_oos_data_leakage_strictly_blocked(self) -> None:
+        rows = _make_pit_series(350, base_ret=0.001)
+        for r in rows:
+            r["total_return"] = r["raw_return"]
+            r["forward_return"] = r["raw_return"] * 2.0
+            r["label"] = 1.0 if r["raw_return"] > 0 else 0.0
+            r["y"] = r["label"]
+            r["secret_future_leak"] = 999.0
+        splitter = PurgedEmbargoSplitter(is_window=189, oos_window=63, label_horizon_bars=5, embargo_bars=10)
+        runner = WalkForwardRunner(splitter=splitter)
+
+        for forbidden_key in ("raw_return", "total_return", "forward_return", "label", "y", "secret_future_leak"):
+            res = runner.run(
+                rows,
+                strategy_factory=lambda k=forbidden_key: _OosFieldProbeStrategy(k),
+                bootstrap_n=50,
+            )
+            self.assertNotIn(forbidden_key, res["predict_feature_allowlist"])
+            if forbidden_key == "secret_future_leak":
+                self.assertIn(forbidden_key, res["oos_dropped_unknown_fields"])
+            else:
+                self.assertIn(forbidden_key, res["oos_stripped_forbidden_fields"])
+
+        # Requesting forbidden feature explicitly fails closed
+        with self.assertRaises(LookaheadError):
+            runner.run(rows, strategy_factory=_MeanSignFoldStrategy, feature_fields=["raw_return"], bootstrap_n=50)
+
+        # Reject unknown OOS fields mode fails closed
+        with self.assertRaises(LookaheadError):
+            runner.run(rows, strategy_factory=_MeanSignFoldStrategy, reject_unknown_oos_fields=True, bootstrap_n=50)
+
+        # Strategy trying to return realized 'net_return' directly (bypassing runner evaluation) fails closed
+        with self.assertRaises(LookaheadError) as ctx:
+            runner.run(
+                rows,
+                strategy_factory=lambda: _OosFieldProbeStrategy("raw_return", return_net=True),
+                bootstrap_n=50,
+            )
+        self.assertIn("STRATEGY_RETURNED_REALIZED_RETURN_FORBIDDEN", str(ctx.exception))
+
+        # Nested container inside an allowlisted feature is stripped (cannot hide future returns)
+        nested_rows = [dict(r, arfez_score={"hidden_future": 0.99}) for r in rows]
+        res_nested = runner.run(nested_rows, strategy_factory=_MeanSignFoldStrategy, bootstrap_n=50)
+        self.assertIn("arfez_score:non_scalar", res_nested["oos_dropped_unknown_fields"])
+
+    def test_round4_p0_3_survivorship_proof_blocks_forgery(self) -> None:
+        rows = _make_pit_series(350, base_ret=0.001)
+        valid_ev = _signed_survivorship_fixture(rows)
+        members = _membership_fixture()
+
+        # 1. Fake vendor + self-attested VERIFIED + valid hash format (no registry / no signature)
+        fake_vendor = dict(valid_ev, source="TOTALLY_MADE_UP_VENDOR_XYZ")
+        res_v = verify_survivorship_evidence(universe_status="SURVIVORSHIP_FREE", survivorship_evidence=fake_vendor, dataset_rows=rows)
+        self.assertFalse(res_v["verified"])
+        self.assertEqual(res_v["provider_verification_status"], "NOT_VERIFIED")
+        self.assertIn("provider_not_in_trusted_registry", res_v["missing_requirements"])
+
+        # 2. Placeholder hashes "a"*64 and "0"*64 rejected
+        for bad_sha in ("a" * 64, "0" * 64):
+            bad_ev = dict(valid_ev, dataset_sha256=bad_sha)
+            res_s = verify_survivorship_evidence(
+                universe_status="SURVIVORSHIP_FREE",
+                survivorship_evidence=bad_ev,
+                dataset_rows=rows,
+                trusted_provider_registry=_UNIT_TEST_REGISTRY,
+            )
+            self.assertFalse(res_s["verified"])
+            self.assertFalse(res_s["sha256_verified"])
+
+        # 3. Wrong date range rejected
+        bad_dr = dict(valid_ev, date_range=["2020-01-01", "2020-12-31"])
+        res_dr = verify_survivorship_evidence(
+            universe_status="SURVIVORSHIP_FREE",
+            survivorship_evidence=bad_dr,
+            dataset_rows=rows,
+            trusted_provider_registry=_UNIT_TEST_REGISTRY,
+        )
+        self.assertFalse(res_dr["verified"])
+        self.assertFalse(res_dr["date_range_verified"])
+
+        # 4. Inflated/fake membership count rejected
+        bad_mem = dict(valid_ev, membership_row_count=999999)
+        res_m = verify_survivorship_evidence(
+            universe_status="SURVIVORSHIP_FREE",
+            survivorship_evidence=bad_mem,
+            dataset_rows=rows,
+            membership_rows=members,
+            trusted_provider_registry=_UNIT_TEST_REGISTRY,
+        )
+        self.assertFalse(res_m["verified"])
+
+        # 5. Tampered row content reusing old valid hash & signature rejected
+        tampered = [dict(r) for r in rows]
+        tampered[0]["raw_return"] = 0.999999
+        res_t = verify_survivorship_evidence(
+            universe_status="SURVIVORSHIP_FREE",
+            survivorship_evidence=valid_ev,
+            dataset_rows=tampered,
+            membership_rows=members,
+            trusted_provider_registry=_UNIT_TEST_REGISTRY,
+        )
+        self.assertFalse(res_t["verified"])
+        self.assertFalse(res_t["sha256_verified"])
+
+        # 6. Default empty TRUSTED_SURVIVORSHIP_PROVIDERS rejects even signed unit-test fixture
+        res_default = verify_survivorship_evidence(
+            universe_status="SURVIVORSHIP_FREE",
+            survivorship_evidence=valid_ev,
+            dataset_rows=rows,
+            membership_rows=members,
+        )
+        self.assertFalse(res_default["verified"])
+        self.assertEqual(res_default["provider_verification_status"], "NOT_VERIFIED")
+        self.assertFalse(res_default["provider_signature_verified"])
 
     def test_pit_dataset_builder_manifest_defaults_unverified(self) -> None:
         builder = PitDatasetBuilder()
@@ -267,10 +485,23 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
                 "available_at": "2025-01-01T00:00:00Z",
             }
         ]
-        ds = builder.build(rows, index_code="SP500", membership_rows=members)
+        # Even if caller attempts self-attestation, PitDatasetBuilder coerces to NOT_VERIFIED
+        ds = builder.build(
+            rows,
+            index_code="SP500",
+            membership_rows=members,
+            provider_verification_status="VERIFIED",
+            delisting_coverage_verified=True,
+        )
         self.assertEqual(ds.manifest["provider_verification_status"], "NOT_VERIFIED")
         self.assertFalse(ds.manifest["delisting_coverage_verified"])
-        audit = verify_survivorship_evidence(universe_status="SURVIVORSHIP_FREE", survivorship_evidence=ds.manifest)
+        self.assertFalse(ds.manifest["corporate_actions_verified"])
+        audit = verify_survivorship_evidence(
+            universe_status="SURVIVORSHIP_FREE",
+            survivorship_evidence=ds.manifest,
+            dataset_rows=ds.rows,
+            membership_rows=members,
+        )
         self.assertFalse(audit["verified"])
 
     def test_walk_forward_multi_asset_panel_and_strict_predict_decision_time(self) -> None:
@@ -302,39 +533,43 @@ class TestP1WalkForwardAndPit(unittest.TestCase):
         rows = _make_pit_series(350, base_ret=0.001)
         splitter = PurgedEmbargoSplitter(is_window=189, oos_window=63, label_horizon_bars=5, embargo_bars=10)
         runner = WalkForwardRunner(splitter=splitter)
-        ev = _verified_survivorship_fixture()
+        ev = _signed_survivorship_fixture(rows)
+        members = _membership_fixture()
 
-        # 1. Singleton reuse
-        singleton = _MeanSignFoldStrategy()
-        res_single = runner.run(rows, strategy_factory=lambda: singleton, universe_status="SURVIVORSHIP_FREE", survivorship_evidence=ev, bootstrap_n=100)
-        self.assertFalse(res_single["retrained_per_fold"])
-        self.assertFalse(res_single["retrain_evidence"]["all_fresh_instances"])
-        self.assertFalse(res_single["lookahead_free"])
+        for label, factory in (
+            ("singleton", (lambda s: (lambda: s))(_MeanSignFoldStrategy())),
+            ("static_fp", _StaticFingerprintStrategy),
+            ("cheating_counter", _CheatingCounterStrategy),
+            ("date_only", _DateOnlyNoOpStrategy),
+            ("hash_data_const_pred", _HashDataConstantPredStrategy),
+            ("perturb_detector", _PerturbDetectorStrategy),
+        ):
+            res = runner.run(
+                rows,
+                strategy_factory=factory,
+                universe_status="SURVIVORSHIP_FREE",
+                survivorship_evidence=ev,
+                membership_rows=members,
+                trusted_provider_registry=_UNIT_TEST_REGISTRY,
+                bootstrap_n=100,
+            )
+            self.assertFalse(res["retrained_per_fold"], f"{label} should NOT pass retrained_per_fold")
+            self.assertEqual(res["retrain_verification_status"], "UNVERIFIED", f"{label} should be UNVERIFIED")
+            self.assertFalse(res["lookahead_free"], f"{label} should NOT pass lookahead_free")
 
-        # 2. Constant/static fingerprint
-        res_static = runner.run(rows, strategy_factory=_StaticFingerprintStrategy, universe_status="SURVIVORSHIP_FREE", survivorship_evidence=ev, bootstrap_n=100)
-        self.assertFalse(res_static["retrained_per_fold"])
-        self.assertFalse(res_static["retrain_evidence"]["all_data_sensitive"])
-        self.assertFalse(res_static["lookahead_free"])
-
-        # 3. Adversarial CheatingCounterStrategy (fake nonce ignoring train_rows)
-        res_cheat = runner.run(rows, strategy_factory=_CheatingCounterStrategy, universe_status="SURVIVORSHIP_FREE", survivorship_evidence=ev, bootstrap_n=100)
-        self.assertFalse(res_cheat["retrained_per_fold"])
-        self.assertFalse(res_cheat["retrain_evidence"]["all_deterministic_repeat"])
-        self.assertFalse(res_cheat["lookahead_free"])
-        self.assertIn("retrained_per_fold", res_cheat["lookahead_failure_reasons"])
-
-        # 4. Date-only no-op strategy (deterministic but ignores target values)
-        res_dateonly = runner.run(rows, strategy_factory=_DateOnlyNoOpStrategy, universe_status="SURVIVORSHIP_FREE", survivorship_evidence=ev, bootstrap_n=100)
-        self.assertFalse(res_dateonly["retrained_per_fold"])
-        self.assertTrue(res_dateonly["retrain_evidence"]["all_deterministic_repeat"])
-        self.assertFalse(res_dateonly["retrain_evidence"]["all_data_sensitive"])
-        self.assertFalse(res_dateonly["lookahead_free"])
-
-        # 5. Precomputed replay MUST NEVER report retrained_per_fold=True
+        # Precomputed replay MUST NEVER report retrained_per_fold=True
         replay_rows = [dict(r, strategy_return=r["raw_return"]) for r in rows]
-        res_pre = runner.run(replay_rows, precomputed_mode=True, universe_status="SURVIVORSHIP_FREE", survivorship_evidence=ev, bootstrap_n=100)
+        res_pre = runner.run(
+            replay_rows,
+            precomputed_mode=True,
+            universe_status="SURVIVORSHIP_FREE",
+            survivorship_evidence=ev,
+            membership_rows=members,
+            trusted_provider_registry=_UNIT_TEST_REGISTRY,
+            bootstrap_n=100,
+        )
         self.assertFalse(res_pre["retrained_per_fold"])
+        self.assertEqual(res_pre["retrain_verification_status"], "UNVERIFIED")
         self.assertEqual(res_pre["retrain_evidence"]["proof_strength"], "NONE_PRECOMPUTED_REPLAY")
         self.assertFalse(res_pre["lookahead_free"])
 
