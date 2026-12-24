@@ -108,15 +108,16 @@ class TestStage32Regression(unittest.TestCase):
         for i in range(len(durs)):
             if evts[i] != 1 or durs[i] > 10:
                 continue
-            gi = max(0.05, g_curve.survival_left(durs[i]))
+            gi_l = max(0.05, g_curve.survival_left(durs[i]))
+            gi_r = max(0.05, g_curve.survival_at(durs[i]))
             for j in range(len(durs)):
                 if i == j:
                     continue
                 if durs[j] > durs[i]:
-                    w = 1.0 / (gi * gi)
+                    w = 1.0 / (gi_l * gi_r)
                 elif evts[j] > 0 and evts[j] != 1 and durs[j] <= durs[i]:
-                    gj = max(0.05, g_curve.survival_left(durs[j]))
-                    w = 1.0 / (gi * gj)
+                    gj_l = max(0.05, g_curve.survival_left(durs[j]))
+                    w = 1.0 / (gi_l * gj_l)
                 else:
                     continue
                 den += w
@@ -141,7 +142,8 @@ class TestStage32Regression(unittest.TestCase):
         expected_w = 1.0 / (gi * gj)
         old_wrong_w = 1.0 / (gi * gi)
         self.assertEqual(res["estimand"], "WOLBERS_GERDS_COMPETING_RISKS_C_K_TAU")
-        self.assertEqual(res["g_definition"], "KM_CENSORING_SURVIVAL_IS_TRAIN_LEFT_CONTINUOUS")
+        self.assertEqual(res["g_definition"], "EXACT_DISCRETE_CENSORING_KM_IS_TRAIN")
+        self.assertEqual(res["tie_convention"], "EVENT_BEFORE_CENSORING")
         self.assertEqual(res["type1_pairs"], 0)
         self.assertEqual(res["type2_pairs"], 1)
         self.assertAlmostEqual(res["weight_sum"], round(expected_w, 4), places=4)
@@ -434,13 +436,15 @@ class TestStage32Regression(unittest.TestCase):
         self.assertEqual(m3["event_code"], int(SurvivalEvent.TP))
         self.assertAlmostEqual(m3["realized_exit_price"], 112.0, places=6)
 
-        # 4. Negative-return merger above SL ($97, -3%) -> CENSORED with negative total_return_pct
+        # 4. Negative-return merger above SL ($97, -3%) -> separated from ordinary censoring (Risk A fix)
         m4 = classify_merger_exit(
             delisting_reason="MERGER_CASH", entry_price=100.0, tp_price=110.0, sl_price=95.0,
             merger_terms={"cash_per_share": 97.0},
         )
         self.assertEqual(m4["event_code"], int(SurvivalEvent.CENSORED))
-        self.assertFalse(m4["is_excluded_for_data"])
+        self.assertTrue(m4["is_excluded_for_data"])
+        self.assertEqual(m4["data_status"], "FORCED_MERGER_NEGATIVE_RETURN_UNFROZEN")
+        self.assertTrue(m4["details"]["economic_loss_realized"])
         self.assertAlmostEqual(m4["total_return_pct"], -0.03, places=6)
         self.assertEqual(m4["details"]["classification"], "MERGER_CASH_NEGATIVE_RETURN_ABOVE_SL")
 
@@ -485,14 +489,16 @@ class TestStage32Regression(unittest.TestCase):
                 bc.append(0.18 + 0.01 * math.sin(t / 7.0) + 0.002 * s)
                 ww.append(1.0)
 
-        r1 = moving_block_brier_delta_ci(dates, mc, bc, ww, block_length=20, n_boot=200, seed=77)
-        r2 = moving_block_brier_delta_ci(dates, mc, bc, ww, block_length=20, n_boot=200, seed=77)
+        cal = sorted(set(dates))
+        r1 = moving_block_brier_delta_ci(dates, mc, bc, ww, block_length=20, n_boot=200, seed=77, trading_calendar=cal)
+        r2 = moving_block_brier_delta_ci(dates, mc, bc, ww, block_length=20, n_boot=200, seed=77, trading_calendar=cal)
         self.assertEqual(r1, r2)
         self.assertEqual(r1["n_date_clusters"], 180)
+        self.assertEqual(r1["resampled_length_exact"], 180)
         self.assertEqual(r1["reliability_status"], "OK")
         self.assertAlmostEqual(r1["delta_brier"], -0.03, places=5)
 
-        # Permuting stock order within same dates leaves date-clustered MBB unchanged
+        # Permuting stock order within same dates leaves date-clustered CBB unchanged
         idx = list(range(len(dates)))
         idx_rev = list(reversed(idx))
         r_perm = moving_block_brier_delta_ci(
@@ -500,13 +506,13 @@ class TestStage32Regression(unittest.TestCase):
             [mc[i] for i in idx_rev],
             [bc[i] for i in idx_rev],
             [ww[i] for i in idx_rev],
-            block_length=20, n_boot=200, seed=77,
+            block_length=20, n_boot=200, seed=77, trading_calendar=cal,
         )
         self.assertEqual(r1["ci95_low"], r_perm["ci95_low"])
         self.assertEqual(r1["ci95_high"], r_perm["ci95_high"])
 
         # Too few blocks guard (T=180, L=40 -> 4.5 < 8.0)
-        cmp_res = compare_bootstrap_methods(dates, mc, bc, ww, block_lengths=(10, 20, 40), n_boot=150, seed=11)
+        cmp_res = compare_bootstrap_methods(dates, mc, bc, ww, block_lengths=(10, 20, 40), n_boot=150, seed=11, trading_calendar=cal)
         self.assertEqual(cmp_res["moving_block_bootstrap"]["L=10"]["reliability_status"], "OK")
         self.assertEqual(cmp_res["moving_block_bootstrap"]["L=20"]["reliability_status"], "OK")
         self.assertEqual(

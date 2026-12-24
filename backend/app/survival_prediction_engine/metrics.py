@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 import random
 from collections import defaultdict
+from datetime import date as _date
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from backend.app.survival_prediction_engine.estimators import StepCurveResult, fit_aalen_johansen
@@ -67,18 +68,24 @@ def uno_ipcw_c_index(
     target_event: Optional[int] = None,
     tau: Optional[int] = None,
     min_g: float = 0.05,
+    tie_convention: str = "EVENT_BEFORE_CENSORING",
 ) -> Dict[str, Any]:
-    """Uno / Wolbers-Gerds IPCW C-index using strictly IS-fit censoring survival G_IS(t-).
+    """Uno / Wolbers-Gerds IPCW C-index using strictly IS-fit censoring survival G_IS.
 
     Estimand (Wolbers et al. 2014, Biostatistics 15(3):526-539):
       C_k(tau) = P(r_i > r_j | delta_i = k, T_i <= tau,
                                [T_j > T_i  OR  (delta_j > 0, delta_j != k, T_j <= T_i)])
 
-    Exact IPCW weights under independent censoring C_i _|_ C_j _|_ (T*, delta*):
-      - Type-1 pair (T_j > T_i):                           w_ij = 1 / G_IS(T_i-)^2
-      - Type-2 pair (delta_j > 0, delta_j != k, T_j<=T_i): w_ij = 1 / (G_IS(T_i-) * G_IS(T_j-))
+    Exact discrete-time IPCW weights under EVENT_BEFORE_CENSORING (observe event if T* <= C):
+      - Type-1 pair (T_j > T_i):
+            P(C_i >= T_i, C_j > T_i) = G_IS(T_i-) * G_IS(T_i)   => w_ij = 1 / (G_IS(T_i-) * G_IS(T_i))
+      - Type-2 pair (delta_j > 0, delta_j != k, T_j <= T_i):
+            P(C_i >= T_i, C_j >= T_j) = G_IS(T_i-) * G_IS(T_j-) => w_ij = 1 / (G_IS(T_i-) * G_IS(T_j-))
+    (Under CONTINUOUS_LEFT, Type-1 uses 1 / G_IS(T_i-)^2; identical when G has no jump at T_i.)
     Tied risk scores receive exact weighted half-credit: 0.5 * w_ij (F-01 fix).
     """
+    if tie_convention not in ("EVENT_BEFORE_CENSORING", "CONTINUOUS_LEFT"):
+        raise ValueError(f"Unsupported tie_convention: {tie_convention!r}")
     n = len(durations)
     num = 0.0
     den = 0.0
@@ -92,7 +99,12 @@ def uno_ipcw_c_index(
         is_case = (ei > 0) if target_event is None else (ei == target_event)
         if not is_case:
             continue
-        gi, trunc_i = _safe_g(g_is_curve, ti, left=True, min_g=min_g)
+        gi_left, trunc_i = _safe_g(g_is_curve, ti, left=True, min_g=min_g)
+        gi_right, trunc_ir = (
+            _safe_g(g_is_curve, ti, left=False, min_g=min_g)
+            if tie_convention == "EVENT_BEFORE_CENSORING"
+            else (gi_left, trunc_i)
+        )
         for j in range(n):
             if i == j:
                 continue
@@ -102,13 +114,13 @@ def uno_ipcw_c_index(
             if not (is_type1 or is_type2):
                 continue
             if is_type1:
-                w = 1.0 / (gi * gi)
+                w = 1.0 / (gi_left * gi_right)
                 type1_pairs += 1
-                if trunc_i:
+                if trunc_i or trunc_ir:
                     trunc_hits += 1
             else:
-                gj, trunc_j = _safe_g(g_is_curve, tj, left=True, min_g=min_g)
-                w = 1.0 / (gi * gj)
+                gj_left, trunc_j = _safe_g(g_is_curve, tj, left=True, min_g=min_g)
+                w = 1.0 / (gi_left * gj_left)
                 type2_pairs += 1
                 if trunc_i or trunc_j:
                     trunc_hits += 1
@@ -117,10 +129,18 @@ def uno_ipcw_c_index(
                 num += w
             elif ri == rj:
                 num += 0.5 * w
+    t1_formula = (
+        "1/(G_IS(ti-)*G_IS(ti))"
+        if tie_convention == "EVENT_BEFORE_CENSORING"
+        else "1/G_IS(ti-)^2"
+    )
     return {
         "uno_c": round(num / den, 6) if den > 0 else None,
         "estimand": "WOLBERS_GERDS_COMPETING_RISKS_C_K_TAU" if target_event is not None else "UNO_OVERALL_C_TAU",
-        "g_definition": "KM_CENSORING_SURVIVAL_IS_TRAIN_LEFT_CONTINUOUS",
+        "g_definition": "EXACT_DISCRETE_CENSORING_KM_IS_TRAIN" if tie_convention == "EVENT_BEFORE_CENSORING" else "KM_CENSORING_SURVIVAL_IS_TRAIN_LEFT_CONTINUOUS",
+        "tie_convention": tie_convention,
+        "type1_weight_formula": t1_formula,
+        "type2_weight_formula": "1/(G_IS(ti-)*G_IS(tj-))",
         "type1_pairs": type1_pairs,
         "type2_pairs": type2_pairs,
         "weight_sum": round(den, 4),
@@ -213,6 +233,12 @@ def ipcw_brier_score(
     g_is_curve: StepCurveResult,
     min_g: float = 0.05,
 ) -> Dict[str, Any]:
+    """Compute BOTH Hájek self-normalized and standard Graf IPCW Brier scores.
+
+    - brier_hajek = sum(w_i * e_i^2) / sum(w_i)  [bounded in [0,1]; NOT standard Graf]
+    - brier_graf  = sum(w_i * e_i^2) / n         [Graf et al. 1999; may exceed 1 under clipping/shift]
+    - weight_sum_over_n = sum(w_i) / n           [diagnostic; ~1.0 under well-specified independent G]
+    """
     contrib, weights, trunc_hits = ipcw_brier_scores_vector(
         durations, events, pred_probs,
         event_code=event_code, horizon=horizon,
@@ -220,13 +246,18 @@ def ipcw_brier_score(
     )
     n = len(durations)
     w_sum = sum(weights)
-    # Standard Graf normalized estimator uses mean(w * err2) or weighted mean sum(w*err2)/sum(w)
-    # Using sum(w*err2)/sum(w) guarantees bounded [0,1] even under finite-sample G truncation.
-    bs = (sum(contrib) / w_sum) if w_sum > 0 else None
+    c_sum = sum(contrib)
+    bs_hajek = (c_sum / w_sum) if w_sum > 0 else None
+    bs_graf = (c_sum / float(n)) if n > 0 else None
     return {
-        "brier": round(bs, 6) if bs is not None else None,
+        "brier": round(bs_hajek, 6) if bs_hajek is not None else None,
+        "brier_hajek": round(bs_hajek, 6) if bs_hajek is not None else None,
+        "brier_graf": round(bs_graf, 6) if bs_graf is not None else None,
+        "estimator": "HAJEK_NORMALIZED_IPCW_BRIER",
+        "primary_field_note": "brier aliases brier_hajek (NOT standard Graf); compare Graf values via brier_graf.",
         "n_total": n,
         "weight_sum": round(w_sum, 4),
+        "weight_sum_over_n": round(w_sum / float(n), 6) if n > 0 else None,
         "truncated_g_count": trunc_hits,
     }
 
@@ -491,6 +522,33 @@ def date_clustered_brier_delta_ci(
     }
 
 
+def _detect_calendar_gaps(sorted_dates: Sequence[str]) -> Dict[str, Any]:
+    if len(sorted_dates) < 2:
+        return {"max_calendar_gap_days": 0, "gaps_gt_3_cal_days": 0, "calendar_continuity_status": "OK"}
+    max_gap = 0
+    gaps_gt3 = 0
+    for i in range(1, len(sorted_dates)):
+        try:
+            d0 = _date.fromisoformat(sorted_dates[i - 1][:10])
+            d1 = _date.fromisoformat(sorted_dates[i][:10])
+            gap = (d1 - d0).days
+            if gap > max_gap:
+                max_gap = gap
+            if gap > 3:
+                gaps_gt3 += 1
+        except ValueError:
+            return {
+                "max_calendar_gap_days": None,
+                "gaps_gt_3_cal_days": None,
+                "calendar_continuity_status": "UNPARSEABLE_DATES",
+            }
+    return {
+        "max_calendar_gap_days": max_gap,
+        "gaps_gt_3_cal_days": gaps_gt3,
+        "calendar_continuity_status": "GAPS_DETECTED" if gaps_gt3 > 0 else "OK",
+    }
+
+
 def moving_block_brier_delta_ci(
     entry_dates: Sequence[str],
     model_contrib: Sequence[float],
@@ -501,92 +559,158 @@ def moving_block_brier_delta_ci(
     n_boot: int = 500,
     seed: int = 42,
     min_effective_blocks: float = 8.0,
+    block_mode: str = "CIRCULAR",
+    trading_calendar: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Date-clustered Moving Block Bootstrap %95 CI for ΔBrier preserving temporal dependence.
+    """Date-clustered Moving/Circular Block Bootstrap %95 CI for Hájek ΔBrier.
 
-    - Same-date cross-sectional stocks are aggregated into a single date cluster first.
-    - Contiguous overlapping trading-day blocks of length L are resampled with replacement.
-    - Flags reliability_status='INSUFFICIENT_BLOCKS_UNRELIABLE' when T/L < min_effective_blocks
-      or T < 2 * L (never declares narrow CIs reliable on too few independent blocks).
+    Stage 3.2.2 guarantees:
+      - Same-date cross-sectional stocks are aggregated into a single date cluster.
+      - Resampled series has EXACT length n_slots (final block is truncated to remaining slots).
+      - Default block_mode='CIRCULAR' ensures equal 1:1 inclusion probability across dates.
+      - Optional trading_calendar preserves missing trading days as empty (0, 0) slots so
+        non-adjacent observed dates are NOT collapsed into false contiguous neighbors.
+      - Flags reliability_status='INSUFFICIENT_BLOCKS_UNRELIABLE' when T/L < min_effective_blocks
+        or T < 2*L.
     """
     if block_length <= 0:
         raise ValueError("block_length must be positive")
+    if block_mode not in ("CIRCULAR", "NON_CIRCULAR"):
+        raise ValueError(f"Unsupported block_mode: {block_mode!r}")
+
     by_date: Dict[str, Tuple[float, float]] = defaultdict(lambda: (0.0, 0.0))
     for d, mc, bc, w in zip(entry_dates, model_contrib, base_contrib, weights):
-        prev_diff, prev_w = by_date[str(d)]
-        by_date[str(d)] = (prev_diff + (mc - bc), prev_w + w)
+        ds = str(d)
+        prev_diff, prev_w = by_date[ds]
+        by_date[ds] = (prev_diff + (mc - bc), prev_w + w)
 
-    dates = sorted(by_date.keys())
-    n_d = len(dates)
-    series = [by_date[d] for d in dates]
+    obs_dates = sorted(by_date.keys())
+    gap_info = _detect_calendar_gaps(obs_dates)
+    missing_cal_count = 0
+
+    if trading_calendar is not None:
+        cal_dates = sorted({str(d) for d in trading_calendar})
+        if obs_dates:
+            lo_d, hi_d = obs_dates[0], obs_dates[-1]
+            cal_span = [d for d in cal_dates if lo_d <= d <= hi_d]
+        else:
+            cal_span = []
+        dates = cal_span
+        series: List[Tuple[float, float]] = []
+        for d in dates:
+            if d in by_date:
+                series.append(by_date[d])
+            else:
+                series.append((0.0, 0.0))
+                missing_cal_count += 1
+        calendar_aligned = True
+    else:
+        dates = obs_dates
+        series = [by_date[d] for d in dates]
+        calendar_aligned = False
+
+    n_slots = len(dates)
+    n_obs_dates = len(obs_dates)
     tot_w = sum(v[1] for v in series)
-    if n_d == 0 or tot_w <= 0:
+    base_meta: Dict[str, Any] = {
+        "method": "CIRCULAR_BLOCK_BOOTSTRAP" if block_mode == "CIRCULAR" else "MOVING_BLOCK_BOOTSTRAP",
+        "block_mode": block_mode,
+        "block_length": int(block_length),
+        "n_date_clusters": n_obs_dates,
+        "n_calendar_slots": n_slots,
+        "calendar_aligned": calendar_aligned,
+        "missing_calendar_dates_count": missing_cal_count,
+        **gap_info,
+    }
+    if n_slots == 0 or tot_w <= 0:
         return {
-            "method": "MOVING_BLOCK_BOOTSTRAP",
-            "block_length": int(block_length),
+            **base_meta,
             "delta_brier": None,
             "ci95_low": None,
             "ci95_high": None,
+            "ci95_width": None,
+            "resampled_length_exact": 0,
             "significant_improvement": None,
-            "n_date_clusters": n_d,
             "n_blocks_available": 0,
             "effective_independent_blocks": 0.0,
             "reliability_status": "INSUFFICIENT_BLOCKS_UNRELIABLE",
         }
 
     point = sum(v[0] for v in series) / tot_w
-    eff_blocks = n_d / float(block_length)
-    n_avail = max(0, n_d - block_length + 1)
-    if n_d < 2 * block_length or n_avail < 2:
+    eff_blocks = n_obs_dates / float(block_length)
+    n_avail = n_slots if block_mode == "CIRCULAR" else max(0, n_slots - block_length + 1)
+    if n_slots < 2 * block_length or n_avail < 2:
         return {
-            "method": "MOVING_BLOCK_BOOTSTRAP",
-            "block_length": int(block_length),
+            **base_meta,
             "delta_brier": round(point, 6),
             "ci95_low": None,
             "ci95_high": None,
+            "ci95_width": None,
+            "resampled_length_exact": n_slots,
             "significant_improvement": None,
-            "n_date_clusters": n_d,
             "n_blocks_available": n_avail,
             "effective_independent_blocks": round(eff_blocks, 3),
             "reliability_status": "INSUFFICIENT_BLOCKS_UNRELIABLE",
         }
 
-    # Precompute contiguous block sums for fast deterministic resampling
-    block_sums: List[Tuple[float, float]] = []
-    for start in range(n_avail):
-        bd = sum(series[t][0] for t in range(start, start + block_length))
-        bw = sum(series[t][1] for t in range(start, start + block_length))
-        block_sums.append((bd, bw))
-
-    k_draw = max(1, int(math.ceil(n_d / float(block_length))))
     rng = random.Random(seed)
+    # Prefix sums over doubled series for O(1) exact truncated block draws
+    if block_mode == "CIRCULAR":
+        ext = series + series
+    else:
+        ext = series
+    pref_d = [0.0] * (len(ext) + 1)
+    pref_w = [0.0] * (len(ext) + 1)
+    for i, (dv, wv) in enumerate(ext):
+        pref_d[i + 1] = pref_d[i] + dv
+        pref_w[i + 1] = pref_w[i] + wv
+
     boot_vals: List[float] = []
     for _ in range(n_boot):
         b_diff = 0.0
         b_w = 0.0
-        for _j in range(k_draw):
-            dv, wv = block_sums[rng.randrange(n_avail)]
-            b_diff += dv
-            b_w += wv
+        taken = 0
+        while taken < n_slots:
+            start = rng.randrange(n_avail)
+            take = min(block_length, n_slots - taken)
+            b_diff += pref_d[start + take] - pref_d[start]
+            b_w += pref_w[start + take] - pref_w[start]
+            taken += take
         if b_w > 0:
             boot_vals.append(b_diff / b_w)
     boot_vals.sort()
+    if not boot_vals:
+        return {
+            **base_meta,
+            "delta_brier": round(point, 6),
+            "ci95_low": None,
+            "ci95_high": None,
+            "ci95_width": None,
+            "resampled_length_exact": n_slots,
+            "significant_improvement": None,
+            "n_blocks_available": n_avail,
+            "effective_independent_blocks": round(eff_blocks, 3),
+            "reliability_status": "INSUFFICIENT_BLOCKS_UNRELIABLE",
+        }
     lo_idx = max(0, int(math.floor(0.025 * (len(boot_vals) - 1))))
     hi_idx = min(len(boot_vals) - 1, int(math.ceil(0.975 * (len(boot_vals) - 1))))
     reliable = eff_blocks >= min_effective_blocks
+    if not calendar_aligned and (gap_info.get("gaps_gt_3_cal_days") or 0) > 0:
+        rel_status = "CALENDAR_GAPS_UNALIGNED_WARNING" if reliable else "INSUFFICIENT_BLOCKS_AND_CALENDAR_GAPS"
+    else:
+        rel_status = "OK" if reliable else "INSUFFICIENT_BLOCKS_UNRELIABLE"
     return {
-        "method": "MOVING_BLOCK_BOOTSTRAP",
-        "block_length": int(block_length),
+        **base_meta,
         "delta_brier": round(point, 6),
         "ci95_low": round(boot_vals[lo_idx], 6),
         "ci95_high": round(boot_vals[hi_idx], 6),
         "ci95_width": round(boot_vals[hi_idx] - boot_vals[lo_idx], 6),
+        "resampled_length_exact": n_slots,
         "significant_improvement": (boot_vals[hi_idx] < 0.0) if reliable else None,
         "significant_raw_unverified": boot_vals[hi_idx] < 0.0,
-        "n_date_clusters": n_d,
         "n_blocks_available": n_avail,
         "effective_independent_blocks": round(eff_blocks, 3),
-        "reliability_status": "OK" if reliable else "INSUFFICIENT_BLOCKS_UNRELIABLE",
+        "reliability_status": rel_status,
     }
 
 
@@ -599,8 +723,10 @@ def compare_bootstrap_methods(
     block_lengths: Sequence[int] = (10, 20, 40),
     n_boot: int = 500,
     seed: int = 42,
+    block_mode: str = "CIRCULAR",
+    trading_calendar: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Compare i.i.d. date-clustered bootstrap against Moving Block Bootstrap across block lengths."""
+    """Compare i.i.d. date-clustered bootstrap against Circular/Moving Block Bootstrap."""
     iid = date_clustered_brier_delta_ci(
         entry_dates, model_contrib, base_contrib, weights, n_boot=n_boot, seed=seed
     )
@@ -611,8 +737,14 @@ def compare_bootstrap_methods(
         mbb[f"L={int(L)}"] = moving_block_brier_delta_ci(
             entry_dates, model_contrib, base_contrib, weights,
             block_length=int(L), n_boot=n_boot, seed=seed + int(L),
+            block_mode=block_mode, trading_calendar=trading_calendar,
         )
-    return {"iid_date_bootstrap": iid, "moving_block_bootstrap": mbb}
+    return {
+        "estimator": "HAJEK_NORMALIZED_IPCW_BRIER_DELTA",
+        "block_mode": block_mode,
+        "iid_date_bootstrap": iid,
+        "moving_block_bootstrap": mbb,
+    }
 
 
 def compute_rank_movement(scores_a: Sequence[float], scores_b: Sequence[float]) -> Dict[str, float]:

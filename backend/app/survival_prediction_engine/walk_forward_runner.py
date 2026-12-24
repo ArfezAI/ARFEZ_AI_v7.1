@@ -148,6 +148,9 @@ class SurvivalWalkForwardRunner:
         ambiguous_total = sum(1 for o in observations if o.tie_status == "AMBIGUOUS_INTRABAR_TIE")
         excluded_for_data_obs = [o for o in observations if o.is_excluded_for_data]
         excluded_for_data_count = len(excluded_for_data_obs)
+        excluded_for_data_breakdown: Dict[str, int] = defaultdict(int)
+        for xo in excluded_for_data_obs:
+            excluded_for_data_breakdown[str(xo.data_status)] += 1
         remaining_after_data = [o for o in observations if not o.is_excluded_for_data]
         if tie_policy == TiePolicy.EXCLUDE_AMBIGUOUS:
             active_obs = [o for o in remaining_after_data if not o.is_excluded_for_tie]
@@ -158,6 +161,9 @@ class SurvivalWalkForwardRunner:
         obs_map = {o.obs_id: o for o in active_obs}
         if len(obs_map) != len(active_obs):
             raise ValueError("Duplicate obs_id detected in survival observations")
+
+        # Full observed trading calendar across ALL input observations (preserves excluded-date gaps!)
+        input_trading_calendar = sorted({o.entry_date for o in observations})
 
         # Count tie distribution across raw splitter boundary only as metadata (F-09)
         tie_ids = {o.obs_id for o in remaining_after_data if o.is_excluded_for_tie}
@@ -231,6 +237,7 @@ class SurvivalWalkForwardRunner:
             fold_cox_brier_tp_max: List[float] = []
             fold_aj_brier_tp_max: List[float] = []
             fold_w_tp_max: List[float] = []
+            fold_dates: List[str] = []
             fold_durs: List[int] = []
             fold_evts: List[int] = []
             fold_p_tp_max: List[float] = []
@@ -331,15 +338,31 @@ class SurvivalWalkForwardRunner:
                 fold_aj_brier_tp_max.extend(ca_m)
                 fold_w_tp_max.extend(ww_m)
 
+                fold_dates.append(obs.entry_date)
                 pooled_durs.append(obs.duration_days)
                 pooled_evts.append(obs.event_code)
                 pooled_dates.append(obs.entry_date)
                 pooled_regimes.append(obs.regime)
                 oos_eval_entries.append({"obs_id": obs.obs_id, "fold": f["fold"], "g_is": g_is})
 
+            fn_oos = len(fold_w_tp_max)
             fw = sum(fold_w_tp_max)
-            fold_bs_cox = (sum(fold_cox_brier_tp_max) / fw) if fw > 0 else None
-            fold_bs_aj = (sum(fold_aj_brier_tp_max) / fw) if fw > 0 else None
+            fold_bs_cox_hajek = (sum(fold_cox_brier_tp_max) / fw) if fw > 0 else None
+            fold_bs_aj_hajek = (sum(fold_aj_brier_tp_max) / fw) if fw > 0 else None
+            fold_bs_cox_graf = (sum(fold_cox_brier_tp_max) / float(fn_oos)) if fn_oos > 0 else None
+            fold_bs_aj_graf = (sum(fold_aj_brier_tp_max) / float(fn_oos)) if fn_oos > 0 else None
+            fold_cal = [d for d in input_trading_calendar if f["oos_start"] <= d <= f["oos_end"]]
+            fold_boot = compare_bootstrap_methods(
+                fold_dates,
+                fold_cox_brier_tp_max,
+                fold_aj_brier_tp_max,
+                fold_w_tp_max,
+                block_lengths=(10, 20),
+                n_boot=self.bootstrap_n,
+                seed=self.seed + int(f["fold"]) * 37,
+                block_mode="CIRCULAR",
+                trading_calendar=fold_cal,
+            )
             fold_reports.append(
                 {
                     "fold": f["fold"],
@@ -358,8 +381,14 @@ class SurvivalWalkForwardRunner:
                     "cox_param_sha256": cox_model.parameter_sha256(),
                     "cox_learned_parameters": cox_model.get_learned_parameters(),
                     "cox_converged": {EVENT_NAMES[k]: m.converged for k, m in cox_model.models.items()},
-                    "fold_tp_max_h_ipcw_brier_cox": round(fold_bs_cox, 6) if fold_bs_cox is not None else None,
-                    "fold_tp_max_h_ipcw_brier_aj": round(fold_bs_aj, 6) if fold_bs_aj is not None else None,
+                    "fold_tp_max_h_ipcw_brier_cox": round(fold_bs_cox_hajek, 6) if fold_bs_cox_hajek is not None else None,
+                    "fold_tp_max_h_ipcw_brier_cox_hajek": round(fold_bs_cox_hajek, 6) if fold_bs_cox_hajek is not None else None,
+                    "fold_tp_max_h_ipcw_brier_cox_graf": round(fold_bs_cox_graf, 6) if fold_bs_cox_graf is not None else None,
+                    "fold_tp_max_h_ipcw_brier_aj": round(fold_bs_aj_hajek, 6) if fold_bs_aj_hajek is not None else None,
+                    "fold_tp_max_h_ipcw_brier_aj_hajek": round(fold_bs_aj_hajek, 6) if fold_bs_aj_hajek is not None else None,
+                    "fold_tp_max_h_ipcw_brier_aj_graf": round(fold_bs_aj_graf, 6) if fold_bs_aj_graf is not None else None,
+                    "fold_tp_max_h_weight_sum_over_n": round(fw / float(fn_oos), 6) if fn_oos > 0 else None,
+                    "fold_tp_max_h_bootstrap": fold_boot,
                     "fold_tp_max_h_harrell_c_ref": harrell_c_index(
                         fold_durs, fold_evts, fold_p_tp_max, target_event=int(SurvivalEvent.TP)
                     ),
@@ -378,42 +407,76 @@ class SurvivalWalkForwardRunner:
         # plus calibration and IBS honestly.
         brier_cox_by_evt_h: Dict[str, Dict[int, Optional[float]]] = {}
         brier_aj_by_evt_h: Dict[str, Dict[int, Optional[float]]] = {}
+        brier_cox_graf_by_evt_h: Dict[str, Dict[int, Optional[float]]] = {}
+        brier_aj_graf_by_evt_h: Dict[str, Dict[int, Optional[float]]] = {}
+        weight_sum_over_n_by_evt_h: Dict[str, Dict[int, Optional[float]]] = {}
         ibs_cox: Dict[str, Optional[float]] = {}
         ibs_aj: Dict[str, Optional[float]] = {}
+        ibs_cox_graf: Dict[str, Optional[float]] = {}
+        ibs_aj_graf: Dict[str, Optional[float]] = {}
         ibs_cox_detailed: Dict[str, Dict[str, Any]] = {}
         ibs_aj_detailed: Dict[str, Dict[str, Any]] = {}
+        ibs_cox_graf_detailed: Dict[str, Dict[str, Any]] = {}
+        ibs_aj_graf_detailed: Dict[str, Dict[str, Any]] = {}
         cal_cox: Dict[str, Dict[int, Dict[str, Any]]] = {}
         lift_delta_ci: Dict[str, Dict[int, Dict[str, Any]]] = {}
+        mbb_by_evt_h: Dict[str, Dict[int, Dict[str, Any]]] = {}
 
         for e in COMPETING_EVENTS:
             ei = int(e)
             ename = EVENT_NAMES[ei]
             brier_cox_by_evt_h[ename] = {}
             brier_aj_by_evt_h[ename] = {}
+            brier_cox_graf_by_evt_h[ename] = {}
+            brier_aj_graf_by_evt_h[ename] = {}
+            weight_sum_over_n_by_evt_h[ename] = {}
             cal_cox[ename] = {}
             lift_delta_ci[ename] = {}
+            mbb_by_evt_h[ename] = {}
             for h in self.horizons:
                 cc, ww = pooled_brier_cox[h][ei]
                 ca, _ = pooled_brier_aj[h][ei]
                 ws = sum(ww)
+                n_obs_h = len(ww)
                 bs_c = (sum(cc) / ws) if ws > 0 else None
                 bs_a = (sum(ca) / ws) if ws > 0 else None
+                bs_c_g = (sum(cc) / float(n_obs_h)) if n_obs_h > 0 else None
+                bs_a_g = (sum(ca) / float(n_obs_h)) if n_obs_h > 0 else None
                 brier_cox_by_evt_h[ename][h] = round(bs_c, 6) if bs_c is not None else None
                 brier_aj_by_evt_h[ename][h] = round(bs_a, 6) if bs_a is not None else None
+                brier_cox_graf_by_evt_h[ename][h] = round(bs_c_g, 6) if bs_c_g is not None else None
+                brier_aj_graf_by_evt_h[ename][h] = round(bs_a_g, 6) if bs_a_g is not None else None
+                weight_sum_over_n_by_evt_h[ename][h] = round(ws / float(n_obs_h), 6) if n_obs_h > 0 else None
                 cal_cox[ename][h] = cif_calibration_summary(
                     pooled_durs, pooled_evts, pooled_by_h_cox[h][ei],
                     event_code=ei, horizon=h,
                 )
-                lift_delta_ci[ename][h] = date_clustered_brier_delta_ci(
+                b_cmp = compare_bootstrap_methods(
                     pooled_dates, cc, ca, ww,
-                    n_boot=self.bootstrap_n, seed=self.seed + ei * 101 + h,
+                    block_lengths=(10, 20, 40),
+                    n_boot=self.bootstrap_n,
+                    seed=self.seed + ei * 101 + h,
+                    block_mode="CIRCULAR",
+                    trading_calendar=input_trading_calendar,
                 )
+                lift_delta_ci[ename][h] = {
+                    **b_cmp["iid_date_bootstrap"],
+                    "circular_block_bootstrap": b_cmp["moving_block_bootstrap"],
+                    "pooling_warning": "POOLED_ROLLING_FOLDS_SHARE_IS_DATA_NOT_STATIONARY",
+                }
+                mbb_by_evt_h[ename][h] = b_cmp
             d_c = integrated_brier_score_detailed(self.horizons, brier_cox_by_evt_h[ename])
             d_a = integrated_brier_score_detailed(self.horizons, brier_aj_by_evt_h[ename])
+            dg_c = integrated_brier_score_detailed(self.horizons, brier_cox_graf_by_evt_h[ename])
+            dg_a = integrated_brier_score_detailed(self.horizons, brier_aj_graf_by_evt_h[ename])
             ibs_cox_detailed[ename] = d_c
             ibs_aj_detailed[ename] = d_a
+            ibs_cox_graf_detailed[ename] = dg_c
+            ibs_aj_graf_detailed[ename] = dg_a
             ibs_cox[ename] = d_c["ibs"]
             ibs_aj[ename] = d_a["ibs"]
+            ibs_cox_graf[ename] = dg_c["ibs"]
+            ibs_aj_graf[ename] = dg_a["ibs"]
 
         # Fold-mean Uno-C & Harrell-C (zero OOS G fitting!)
         uno_vals = [fr["fold_tp_max_h_uno_c"]["uno_c"] for fr in fold_reports if fr["fold_tp_max_h_uno_c"]["uno_c"] is not None]
@@ -431,22 +494,30 @@ class SurvivalWalkForwardRunner:
             ca_r = [pooled_brier_aj[max_h][tp_i][0][i] for i in idxs]
             ww_r = [pooled_brier_cox[max_h][tp_i][1][i] for i in idxs]
             wr = sum(ww_r)
+            nr = len(idxs)
             regime_breakdown[reg] = {
-                "n_obs": len(idxs),
+                "n_obs": nr,
                 "cox_ipcw_brier_tp_max_h": round(sum(cc_r) / wr, 6) if wr > 0 else None,
+                "cox_ipcw_brier_graf_tp_max_h": round(sum(cc_r) / float(nr), 6) if nr > 0 else None,
                 "aj_ipcw_brier_tp_max_h": round(sum(ca_r) / wr, 6) if wr > 0 else None,
+                "aj_ipcw_brier_graf_tp_max_h": round(sum(ca_r) / float(nr), 6) if nr > 0 else None,
                 "delta_brier": round((sum(cc_r) - sum(ca_r)) / wr, 6) if wr > 0 else None,
+                "estimator": "HAJEK_NORMALIZED_IPCW_BRIER",
             }
 
-        mbb_comparison_tp_max_h = compare_bootstrap_methods(
-            pooled_dates,
-            pooled_brier_cox[max_h][tp_i][0],
-            pooled_brier_aj[max_h][tp_i][0],
-            pooled_brier_cox[max_h][tp_i][1],
-            block_lengths=(10, 20, 40),
-            n_boot=self.bootstrap_n,
-            seed=self.seed,
-        )
+        mbb_comparison_tp_max_h = {
+            **mbb_by_evt_h["TP"][max_h],
+            "pooling_warning": "POOLED_ROLLING_FOLDS_SHARE_IS_DATA_NOT_STATIONARY",
+        }
+        bootstrap_comparison_by_fold = [
+            {
+                "fold": fr["fold"],
+                "oos_start": fr["oos_start"],
+                "oos_end": fr["oos_end"],
+                "bootstrap": fr["fold_tp_max_h_bootstrap"],
+            }
+            for fr in fold_reports
+        ]
 
         # Rank-movement diagnostic comparing Cox vs feature-free AJ baseline (all AJ scores tied -> pure diagnostic)
         rank_diag = compute_rank_movement(
@@ -515,6 +586,7 @@ class SurvivalWalkForwardRunner:
             "tie_policy": tie_policy.value,
             "ambiguous_tie_count": ambiguous_total,
             "excluded_for_data_count": excluded_for_data_count,
+            "excluded_for_data_breakdown": dict(sorted(excluded_for_data_breakdown.items())),
             "excluded_for_tie_count": excluded_count,
             "excluded_for_tie_total_in_dataset": len(tie_ids),
             "excluded_for_tie_in_oos_window": excluded_for_tie_in_oos_window,
@@ -531,18 +603,31 @@ class SurvivalWalkForwardRunner:
             "oos_observation_count": len(pooled_durs),
             "oos_event_counts": event_counts,
             "metrics": {
+                "ipcw_brier_estimator_default": "HAJEK_NORMALIZED_IPCW_BRIER",
                 "tp_max_h_harrell_c_ref_mean": round(sum(har_vals) / len(har_vals), 6) if har_vals else None,
                 "tp_max_h_uno_c_ipcw_mean": round(sum(uno_vals) / len(uno_vals), 6) if uno_vals else None,
                 "td_auc_tp_by_horizon": td_auc_tp_by_h,
                 "ipcw_brier_cox": brier_cox_by_evt_h,
+                "ipcw_brier_cox_hajek": brier_cox_by_evt_h,
+                "ipcw_brier_cox_graf": brier_cox_graf_by_evt_h,
                 "ipcw_brier_aalen_johansen": brier_aj_by_evt_h,
+                "ipcw_brier_aalen_johansen_hajek": brier_aj_by_evt_h,
+                "ipcw_brier_aalen_johansen_graf": brier_aj_graf_by_evt_h,
+                "ipcw_weight_sum_over_n": weight_sum_over_n_by_evt_h,
                 "ibs_cox": ibs_cox,
+                "ibs_cox_hajek": ibs_cox,
+                "ibs_cox_graf": ibs_cox_graf,
                 "ibs_aalen_johansen": ibs_aj,
+                "ibs_aalen_johansen_hajek": ibs_aj,
+                "ibs_aalen_johansen_graf": ibs_aj_graf,
                 "ibs_cox_detailed": ibs_cox_detailed,
                 "ibs_aalen_johansen_detailed": ibs_aj_detailed,
+                "ibs_cox_graf_detailed": ibs_cox_graf_detailed,
+                "ibs_aalen_johansen_graf_detailed": ibs_aj_graf_detailed,
                 "cif_calibration_cox": cal_cox,
                 "lift_delta_brier_ci_cox_vs_aj": lift_delta_ci,
                 "bootstrap_comparison_tp_max_h": mbb_comparison_tp_max_h,
+                "bootstrap_comparison_by_fold": bootstrap_comparison_by_fold,
                 "rmst_error_cox_by_horizon": rmst_err_cox_by_h,
                 "regime_breakdown_tp_max_h": regime_breakdown,
                 "rank_movement_cox_vs_aj_diag": rank_diag,

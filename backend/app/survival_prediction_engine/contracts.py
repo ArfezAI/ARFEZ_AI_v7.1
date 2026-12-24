@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
-MODULE_VERSION = "0.2.0-stage32-repaired"
+MODULE_VERSION = "0.2.1-stage322-repaired"
 DEFAULT_HORIZONS: Tuple[int, ...] = (1, 3, 5, 10, 20)
 NOVARTIS_V25_PARITY_STATUS = "NOT_VERIFIED"
 
@@ -158,7 +158,7 @@ class SurvivalObservation:
     trend_rule_id: str = "NONE"
     is_excluded_for_tie: bool = False
     is_excluded_for_data: bool = False
-    data_status: str = "OK"             # OK | UNKNOWN_MERGER_CONSIDERATION | PRE_MERGER_DELISTING_AMBIGUOUS
+    data_status: str = "OK"             # OK | UNKNOWN_MERGER_CONSIDERATION | PRE_MERGER_DELISTING_AMBIGUOUS | FORCED_MERGER_NEGATIVE_RETURN_UNFROZEN | UNVERIFIED_BANKRUPTCY_SETTLEMENT
     total_return_pct: Optional[float] = None
     corporate_action_details: Dict[str, Any] = field(default_factory=dict)
     gap_through_sl: bool = False

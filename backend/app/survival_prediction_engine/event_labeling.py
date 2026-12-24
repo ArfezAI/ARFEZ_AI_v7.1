@@ -141,9 +141,9 @@ def classify_merger_exit(
         if exch_ratio is not None and acq_px is not None and exch_ratio > 0.0 and acq_px > 0.0:
             consideration = exch_ratio * acq_px + div_adj
             basis = "EXCHANGE_RATIO_X_ACQUIRER_CLOSE"
-        elif settle_px is not None:
+        elif settle_px is not None and terms.get("stock_total_verified") is True:
             consideration = settle_px + div_adj
-            basis = "FINAL_SETTLEMENT_PX"
+            basis = "VERIFIED_FINAL_SETTLEMENT_PX"
     elif reason == "MERGER_MIXED":
         if (
             cash_px is not None
@@ -211,7 +211,24 @@ def classify_merger_exit(
             "gap_through_sl": consideration < sl_price,
             "details": {**meta, "classification": f"{reason}_NEGATIVE_STOP_BREACH"},
         }
-    cls_lbl = f"{reason}_NEGATIVE_RETURN_ABOVE_SL" if tot_ret < 0.0 else f"{reason}_NEUTRAL_EXIT"
+    if tot_ret < 0.0:
+        # Risk A fix: negative-return forced merger exit is a realized economic loss,
+        # NOT ordinary independent right-censoring. Exclude from clean CIF/KM fitting
+        # until PROJECT_OWNER freezes the corporate-action taxonomy.
+        return {
+            "event_code": int(SurvivalEvent.CENSORED),
+            "data_status": "FORCED_MERGER_NEGATIVE_RETURN_UNFROZEN",
+            "is_excluded_for_data": True,
+            "realized_exit_price": consideration,
+            "total_return_pct": round(tot_ret, 6),
+            "gap_through_sl": False,
+            "details": {
+                **meta,
+                "classification": f"{reason}_NEGATIVE_RETURN_ABOVE_SL",
+                "economic_loss_realized": True,
+                "excluded_reason": "FORCED_EXIT_NEGATIVE_RETURN_NOT_INDEPENDENT_CENSORING",
+            },
+        }
     return {
         "event_code": int(SurvivalEvent.CENSORED),
         "data_status": "OK",
@@ -219,7 +236,7 @@ def classify_merger_exit(
         "realized_exit_price": consideration,
         "total_return_pct": round(tot_ret, 6),
         "gap_through_sl": False,
-        "details": {**meta, "classification": cls_lbl},
+        "details": {**meta, "classification": f"{reason}_NEUTRAL_OR_GAIN_ABOVE_SL"},
     }
 
 
@@ -334,7 +351,41 @@ def label_forward_path(
         if delisting_date and bar_date >= delisting_date and reason_upper in ADVERSE_DELIST_REASONS:
             settle = _finite_nonneg_optional(final_settlement_px)
             if settle is None:
-                settle = c_px
+                # Risk B fix: NEVER silently substitute last exchange close price as bankruptcy recovery!
+                return SurvivalObservation(
+                    obs_id=obs_id,
+                    symbol=symbol,
+                    security_id=security_id,
+                    entry_date=entry_date,
+                    decision_time=decision_time,
+                    available_at=available_at,
+                    published_at=published_at,
+                    retrieved_at=retrieved_at,
+                    revision_no=revision_no,
+                    group_key=group_key,
+                    regime=regime,
+                    features=clean_features,
+                    duration_days=step_idx,
+                    event_code=int(SurvivalEvent.SL),
+                    label_end_date=bar_date,
+                    tie_status="CLEAR",
+                    delist_flag=True,
+                    timeout_rule_applied=False,
+                    trend_rule_id=t_cfg.rule.value,
+                    is_excluded_for_data=True,
+                    data_status="UNVERIFIED_BANKRUPTCY_SETTLEMENT",
+                    total_return_pct=None,
+                    corporate_action_details={
+                        "delisting_reason": reason_upper,
+                        "approval_status": "RESEARCH_HYPOTHESIS_UNFROZEN",
+                        "settlement_verified": False,
+                        "settlement_imputed": False,
+                        "last_observed_close_ref": c_px,
+                        "excluded_reason": "MISSING_VERIFIED_RECOVERY_SETTLEMENT_PRICE",
+                    },
+                    gap_through_sl=False,
+                    realized_exit_price=None,
+                )
             tot_ret = (settle - entry_price) / entry_price
             return SurvivalObservation(
                 obs_id=obs_id,
@@ -358,7 +409,13 @@ def label_forward_path(
                 trend_rule_id=t_cfg.rule.value,
                 data_status="OK",
                 total_return_pct=round(tot_ret, 6),
-                corporate_action_details={"delisting_reason": reason_upper, "settlement_px": settle},
+                corporate_action_details={
+                    "delisting_reason": reason_upper,
+                    "approval_status": "RESEARCH_HYPOTHESIS_UNFROZEN",
+                    "settlement_verified": True,
+                    "settlement_imputed": False,
+                    "settlement_px": settle,
+                },
                 gap_through_sl=settle < sl_price,
                 realized_exit_price=settle,
             )
@@ -427,6 +484,7 @@ def label_forward_path(
                 delist_flag=False,
                 trend_rule_id=t_cfg.rule.value,
                 gap_through_sl=True,
+                total_return_pct=round((o_px - entry_price) / entry_price, 6),
                 realized_exit_price=o_px,
             )
         if open_tp and not open_sl:
@@ -449,6 +507,7 @@ def label_forward_path(
                 tie_status="CLEAR",
                 delist_flag=False,
                 trend_rule_id=t_cfg.rule.value,
+                total_return_pct=round((o_px - entry_price) / entry_price, 6),
                 realized_exit_price=o_px,
             )
 
@@ -485,6 +544,7 @@ def label_forward_path(
                 delist_flag=False,
                 trend_rule_id=t_cfg.rule.value,
                 is_excluded_for_tie=excluded,
+                total_return_pct=(round((exit_px - entry_price) / entry_price, 6) if exit_px is not None else None),
                 realized_exit_price=exit_px,
             )
 
@@ -508,6 +568,7 @@ def label_forward_path(
                 tie_status="CLEAR",
                 trend_rule_id=t_cfg.rule.value,
                 gap_through_sl=False,
+                total_return_pct=round((sl_price - entry_price) / entry_price, 6),
                 realized_exit_price=sl_price,
             )
 
@@ -530,6 +591,7 @@ def label_forward_path(
                 label_end_date=bar_date,
                 tie_status="CLEAR",
                 trend_rule_id=t_cfg.rule.value,
+                total_return_pct=round((tp_price - entry_price) / entry_price, 6),
                 realized_exit_price=tp_price,
             )
 
@@ -561,6 +623,7 @@ def label_forward_path(
                 label_end_date=bar_date,
                 tie_status="CLEAR",
                 trend_rule_id=t_cfg.rule.value,
+                total_return_pct=round((c_px - entry_price) / entry_price, 6),
                 realized_exit_price=c_px,
             )
 
@@ -585,6 +648,7 @@ def label_forward_path(
                 tie_status="CLEAR",
                 timeout_rule_applied=True,
                 trend_rule_id=t_cfg.rule.value,
+                total_return_pct=round((c_px - entry_price) / entry_price, 6),
                 realized_exit_price=c_px,
             )
 

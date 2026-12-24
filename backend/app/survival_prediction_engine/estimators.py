@@ -187,19 +187,65 @@ def fit_censoring_km(
     events: Sequence[int],
     *,
     split_role: str = "IS_TRAIN",
+    tie_convention: str = "EVENT_BEFORE_CENSORING",
 ) -> StepCurveResult:
     """Fit censoring survival G(t) = P(C > t) strictly on IS_TRAIN observations.
 
-    Convention: events occur just before censoring at tied times, so events at t are
-    removed from the censoring risk set only AFTER censoring? No — standard KM for G(t):
-    if an observation experiences an event at t, it is censored for the censoring process
-    at t, so both are in risk set n_j and censoring jump is c_j / n_j (exact inverse of S).
-    Wait: for exact IPCW consistency at tied integer days, evaluate G(t-) strictly < t.
+    Exact discrete-time tie convention (EVENT_BEFORE_CENSORING):
+      At integer day t, failure/competing events occur strictly BEFORE censoring.
+      Thus observe (T*, delta*) when T* <= C, and (C, 0) when C < T*.
+      Therefore:
+        - P(T = t, delta = 0) = P(C = t) * P(T* > t)
+        - Risk set for censoring at t MUST exclude events at t:
+            n_cens_risk(t) = #{m : T_m > t OR (T_m == t AND delta_m == 0)} = at_risk(t) - d(t)
+        - Exact hazard: h_C(t) = c(t) / n_cens_risk(t)
+        - G(t)  = P(C > t)  (right-continuous)
+        - G(t-) = P(C >= t) (left-continuous)
+    (Under CONTINUOUS_NO_TIES, d(t) and c(t) never coincide so both formulas agree.)
     """
     if split_role != "IS_TRAIN":
         raise ValueError(f"LEAKAGE_GUARD_IPCW_G_MUST_BE_IS_TRAIN: got {split_role!r}")
-    flipped = [1 if int(e) == 0 else 0 for e in events]
-    return fit_kaplan_meier(durations, flipped)
+    if tie_convention not in ("EVENT_BEFORE_CENSORING", "STANDARD_FLIPPED_KM"):
+        raise ValueError(f"Unsupported tie_convention: {tie_convention!r}")
+    if tie_convention == "STANDARD_FLIPPED_KM":
+        flipped = [1 if int(e) == 0 else 0 for e in events]
+        return fit_kaplan_meier(durations, flipped)
+
+    n = len(durations)
+    if n == 0 or n != len(events):
+        raise ValueError("durations and events must be non-empty and equal length")
+
+    ev_by_t: Dict[int, int] = defaultdict(int)
+    cens_by_t: Dict[int, int] = defaultdict(int)
+    for t, e in zip(durations, events):
+        ti = int(t)
+        if ti <= 0:
+            raise ValueError(f"duration must be >= 1, got {ti}")
+        if int(e) > 0:
+            ev_by_t[ti] += 1
+        else:
+            cens_by_t[ti] += 1
+
+    unique_t = sorted(set(ev_by_t.keys()) | set(cens_by_t.keys()))
+    at_risk = n
+    g_curr = 1.0
+    times_out: List[int] = []
+    g_out: List[float] = []
+    for t in unique_t:
+        d = ev_by_t.get(t, 0)
+        c = cens_by_t.get(t, 0)
+        cens_risk = at_risk - d
+        if c > 0 and cens_risk > 0:
+            g_curr *= 1.0 - (c / float(cens_risk))
+            times_out.append(t)
+            g_out.append(max(0.0, g_curr))
+        at_risk -= d + c
+    return StepCurveResult(
+        times=tuple(times_out),
+        survival_at_t=tuple(g_out),
+        cif_at_t={},
+        n_obs=n,
+    )
 
 
 def _aalen_johansen_from_counts(
