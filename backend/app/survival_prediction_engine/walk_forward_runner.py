@@ -45,10 +45,12 @@ from backend.app.survival_prediction_engine.estimators import (
 )
 from backend.app.survival_prediction_engine.metrics import (
     cif_calibration_summary,
+    compare_bootstrap_methods,
     compute_rank_movement,
     date_clustered_brier_delta_ci,
     harrell_c_index,
     integrated_brier_score,
+    integrated_brier_score_detailed,
     ipcw_brier_score,
     ipcw_brier_scores_vector,
     ipcw_rmst_time_error,
@@ -144,15 +146,21 @@ class SurvivalWalkForwardRunner:
             raise ValueError("observations must not be empty")
 
         ambiguous_total = sum(1 for o in observations if o.tie_status == "AMBIGUOUS_INTRABAR_TIE")
+        excluded_for_data_obs = [o for o in observations if o.is_excluded_for_data]
+        excluded_for_data_count = len(excluded_for_data_obs)
+        remaining_after_data = [o for o in observations if not o.is_excluded_for_data]
         if tie_policy == TiePolicy.EXCLUDE_AMBIGUOUS:
-            active_obs = [o for o in observations if not o.is_excluded_for_tie]
+            active_obs = [o for o in remaining_after_data if not o.is_excluded_for_tie]
         else:
-            active_obs = list(observations)
-        excluded_count = len(observations) - len(active_obs)
+            active_obs = list(remaining_after_data)
+        excluded_count = len(remaining_after_data) - len(active_obs)
 
         obs_map = {o.obs_id: o for o in active_obs}
         if len(obs_map) != len(active_obs):
             raise ValueError("Duplicate obs_id detected in survival observations")
+
+        # Count tie distribution across raw splitter boundary only as metadata (F-09)
+        tie_ids = {o.obs_id for o in remaining_after_data if o.is_excluded_for_tie}
 
         splitter_rows = [_obs_to_splitter_row(o) for o in active_obs]
         folds = self._splitter.split(splitter_rows)
@@ -372,6 +380,8 @@ class SurvivalWalkForwardRunner:
         brier_aj_by_evt_h: Dict[str, Dict[int, Optional[float]]] = {}
         ibs_cox: Dict[str, Optional[float]] = {}
         ibs_aj: Dict[str, Optional[float]] = {}
+        ibs_cox_detailed: Dict[str, Dict[str, Any]] = {}
+        ibs_aj_detailed: Dict[str, Dict[str, Any]] = {}
         cal_cox: Dict[str, Dict[int, Dict[str, Any]]] = {}
         lift_delta_ci: Dict[str, Dict[int, Dict[str, Any]]] = {}
 
@@ -398,8 +408,12 @@ class SurvivalWalkForwardRunner:
                     pooled_dates, cc, ca, ww,
                     n_boot=self.bootstrap_n, seed=self.seed + ei * 101 + h,
                 )
-            ibs_cox[ename] = integrated_brier_score(self.horizons, brier_cox_by_evt_h[ename])
-            ibs_aj[ename] = integrated_brier_score(self.horizons, brier_aj_by_evt_h[ename])
+            d_c = integrated_brier_score_detailed(self.horizons, brier_cox_by_evt_h[ename])
+            d_a = integrated_brier_score_detailed(self.horizons, brier_aj_by_evt_h[ename])
+            ibs_cox_detailed[ename] = d_c
+            ibs_aj_detailed[ename] = d_a
+            ibs_cox[ename] = d_c["ibs"]
+            ibs_aj[ename] = d_a["ibs"]
 
         # Fold-mean Uno-C & Harrell-C (zero OOS G fitting!)
         uno_vals = [fr["fold_tp_max_h_uno_c"]["uno_c"] for fr in fold_reports if fr["fold_tp_max_h_uno_c"]["uno_c"] is not None]
@@ -423,6 +437,16 @@ class SurvivalWalkForwardRunner:
                 "aj_ipcw_brier_tp_max_h": round(sum(ca_r) / wr, 6) if wr > 0 else None,
                 "delta_brier": round((sum(cc_r) - sum(ca_r)) / wr, 6) if wr > 0 else None,
             }
+
+        mbb_comparison_tp_max_h = compare_bootstrap_methods(
+            pooled_dates,
+            pooled_brier_cox[max_h][tp_i][0],
+            pooled_brier_aj[max_h][tp_i][0],
+            pooled_brier_cox[max_h][tp_i][1],
+            block_lengths=(10, 20, 40),
+            n_boot=self.bootstrap_n,
+            seed=self.seed,
+        )
 
         # Rank-movement diagnostic comparing Cox vs feature-free AJ baseline (all AJ scores tied -> pure diagnostic)
         rank_diag = compute_rank_movement(
@@ -471,6 +495,13 @@ class SurvivalWalkForwardRunner:
         for ev in pooled_evts:
             event_counts[EVENT_NAMES[int(ev)]] += 1
 
+        oos_windows = [(fr["oos_start"], fr["oos_end"]) for fr in fold_reports]
+        excluded_for_tie_in_oos_window = sum(
+            1
+            for o in remaining_after_data
+            if o.is_excluded_for_tie and any(s <= o.entry_date <= e for s, e in oos_windows)
+        ) if tie_policy == TiePolicy.EXCLUDE_AMBIGUOUS else 0
+
         report: Dict[str, Any] = {
             "module_version": MODULE_VERSION,
             "research_only": RESEARCH_ONLY,
@@ -480,9 +511,13 @@ class SurvivalWalkForwardRunner:
             "real_market_data_verified": False,
             "postgres_verified": False,
             "data_mode": data_mode,
+            "owner_decisions_pending": ["EVENT_D_DEFINITION", "MERGER_CLASSIFICATION_RULES"],
             "tie_policy": tie_policy.value,
             "ambiguous_tie_count": ambiguous_total,
+            "excluded_for_data_count": excluded_for_data_count,
             "excluded_for_tie_count": excluded_count,
+            "excluded_for_tie_total_in_dataset": len(tie_ids),
+            "excluded_for_tie_in_oos_window": excluded_for_tie_in_oos_window,
             "trend_rule_id": trend_rule_id,
             "trend_rule_approval": trend_rule_approval,
             "horizons": list(self.horizons),
@@ -503,8 +538,11 @@ class SurvivalWalkForwardRunner:
                 "ipcw_brier_aalen_johansen": brier_aj_by_evt_h,
                 "ibs_cox": ibs_cox,
                 "ibs_aalen_johansen": ibs_aj,
+                "ibs_cox_detailed": ibs_cox_detailed,
+                "ibs_aalen_johansen_detailed": ibs_aj_detailed,
                 "cif_calibration_cox": cal_cox,
                 "lift_delta_brier_ci_cox_vs_aj": lift_delta_ci,
+                "bootstrap_comparison_tp_max_h": mbb_comparison_tp_max_h,
                 "rmst_error_cox_by_horizon": rmst_err_cox_by_h,
                 "regime_breakdown_tp_max_h": regime_breakdown,
                 "rank_movement_cox_vs_aj_diag": rank_diag,

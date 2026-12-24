@@ -24,6 +24,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from backend.app.survival_prediction_engine.contracts import (
     COMPETING_EVENTS,
     DEFAULT_HORIZONS,
+    ModelConvergenceError,
+    SurvivalDataValidationError,
     SurvivalEvent,
     SurvivalObservation,
 )
@@ -402,11 +404,21 @@ class CauseSpecificCoxModel:
     def _linear_predictor(self, features: Dict[str, float]) -> float:
         eta = 0.0
         for name, mu, sd, b in zip(self.feature_names, self.feature_means, self.feature_stds, self.beta):
-            val = float(features.get(name, mu))
+            if name not in features:
+                raise SurvivalDataValidationError(f"COX_PREDICT_MISSING_FEATURE:{name}")
+            raw_val = features[name]
+            if raw_val is None or isinstance(raw_val, bool):
+                raise SurvivalDataValidationError(f"COX_PREDICT_INVALID_FEATURE:{name}={raw_val!r}")
+            try:
+                val = float(raw_val)
+            except (TypeError, ValueError) as exc:
+                raise SurvivalDataValidationError(f"COX_PREDICT_NON_NUMERIC_FEATURE:{name}={raw_val!r}") from exc
             if not math.isfinite(val):
-                val = mu
+                raise SurvivalDataValidationError(f"COX_PREDICT_NON_FINITE_FEATURE:{name}={val!r}")
             z = (val - mu) / sd
             eta += b * z
+        if not math.isfinite(eta):
+            raise SurvivalDataValidationError(f"COX_PREDICT_NON_FINITE_ETA:event={self.event_code}")
         return max(-_ETA_CLIP, min(_ETA_CLIP, eta))
 
     def baseline_increments(self, group_key: str) -> Tuple[Tuple[Tuple[int, float], ...], bool]:
@@ -675,13 +687,38 @@ class CompetingRisksGroupedCox:
             raise ValueError("Observations must contain at least one causal scalar feature")
 
         n = len(observations)
+        # Fail-closed validation on ALL IS_TRAIN feature values, durations & event codes (F-03)
+        for o in observations:
+            if o.duration_days is None or isinstance(o.duration_days, bool) or int(o.duration_days) <= 0:
+                raise SurvivalDataValidationError(f"COX_FIT_INVALID_DURATION:obs={o.obs_id}:t={o.duration_days!r}")
+            if int(o.event_code) not in (0, 1, 2, 3, 4):
+                raise SurvivalDataValidationError(f"COX_FIT_INVALID_EVENT_CODE:obs={o.obs_id}:e={o.event_code!r}")
+            for fn in feat_names:
+                if fn not in o.features:
+                    raise SurvivalDataValidationError(f"COX_FIT_MISSING_FEATURE:obs={o.obs_id}:feat={fn}")
+                raw_v = o.features[fn]
+                if raw_v is None or isinstance(raw_v, bool):
+                    raise SurvivalDataValidationError(f"COX_FIT_INVALID_FEATURE:obs={o.obs_id}:feat={fn}:val={raw_v!r}")
+                try:
+                    fv = float(raw_v)
+                except (TypeError, ValueError) as exc:
+                    raise SurvivalDataValidationError(
+                        f"COX_FIT_NON_NUMERIC_FEATURE:obs={o.obs_id}:feat={fn}:val={raw_v!r}"
+                    ) from exc
+                if not math.isfinite(fv):
+                    raise SurvivalDataValidationError(
+                        f"COX_FIT_NON_FINITE_FEATURE:obs={o.obs_id}:feat={fn}:val={fv!r}"
+                    )
+
         means: List[float] = []
         stds: List[float] = []
         for fn in feat_names:
-            vals = [float(o.features.get(fn, 0.0)) for o in observations]
+            vals = [float(o.features[fn]) for o in observations]
             mu = sum(vals) / float(n)
             var = sum((v - mu) ** 2 for v in vals) / max(1.0, float(n - 1))
             sd = math.sqrt(var)
+            if not math.isfinite(mu) or not math.isfinite(sd):
+                raise SurvivalDataValidationError(f"COX_FIT_NON_FINITE_SCALER:feat={fn}:mu={mu}:sd={sd}")
             means.append(mu)
             stds.append(sd if sd > 1e-8 else 1.0)
 
@@ -690,12 +727,13 @@ class CompetingRisksGroupedCox:
         raw_events: List[int] = []
         groups: List[str] = []
         for o in observations:
-            z_rows.append(
-                [
-                    (float(o.features.get(fn, mu)) - mu) / sd
-                    for fn, mu, sd in zip(feat_names, means, stds)
-                ]
-            )
+            z_row = [
+                (float(o.features[fn]) - mu) / sd
+                for fn, mu, sd in zip(feat_names, means, stds)
+            ]
+            if not all(math.isfinite(zv) for zv in z_row):
+                raise SurvivalDataValidationError(f"COX_FIT_NON_FINITE_ZROW:obs={o.obs_id}")
+            z_rows.append(z_row)
             times.append(int(o.duration_days))
             raw_events.append(int(o.event_code))
             groups.append(str(o.group_key))
@@ -705,8 +743,9 @@ class CompetingRisksGroupedCox:
         self.feature_stds = tuple(stds)
         self.fitted_n = n
         self.models = {}
+        non_converged: List[int] = []
         for k in _EVENT_INTS:
-            self.models[k] = _fit_single_grouped_cox(
+            sub = _fit_single_grouped_cox(
                 event_code=k,
                 z_rows=z_rows,
                 times=times,
@@ -719,6 +758,11 @@ class CompetingRisksGroupedCox:
                 max_iter=self.max_iter,
                 min_group_events=self.min_group_events,
             )
+            self.models[k] = sub
+            if not sub.converged or not all(math.isfinite(b) for b in sub.beta):
+                non_converged.append(k)
+        if non_converged:
+            raise ModelConvergenceError(f"COX_FIT_FAILED_TO_CONVERGE:events={non_converged}:l2={self.l2_penalty}")
         return self
 
     def get_learned_parameters(self) -> Dict[str, Any]:
@@ -747,6 +791,9 @@ class CompetingRisksGroupedCox:
         """
         if not self.models:
             raise RuntimeError("CompetingRisksGroupedCox must be fitted before predict_multi_horizon")
+        unconverged = [k for k, m in self.models.items() if not m.converged or not all(math.isfinite(b) for b in m.beta)]
+        if unconverged:
+            raise ModelConvergenceError(f"COX_PREDICT_BLOCKED_UNCONVERGED_MODEL:events={unconverged}")
 
         hzs = tuple(sorted(int(h) for h in horizons))
         max_h = max(hzs)

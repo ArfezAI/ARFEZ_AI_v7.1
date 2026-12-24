@@ -14,6 +14,7 @@ import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from backend.app.survival_prediction_engine.contracts import (
+    SurvivalDataValidationError,
     SurvivalEvent,
     SurvivalObservation,
     TiePolicy,
@@ -22,6 +23,204 @@ from backend.app.survival_prediction_engine.contracts import (
 )
 
 ADVERSE_DELIST_REASONS = frozenset({"BANKRUPTCY", "DELISTED_OTHER"})
+MERGER_DELIST_REASONS = frozenset({"MERGER_CASH", "MERGER_STOCK", "MERGER_MIXED"})
+PRE_MERGER_DELIST_REASONS = frozenset({"PRE_MERGER_DELISTING", "MERGER_PRE_DELIST"})
+
+
+def _parse_finite_positive_price(raw: Any, field_name: str, obs_id: str, bar_date: str) -> float:
+    if raw is None or isinstance(raw, bool):
+        raise SurvivalDataValidationError(f"OHLC_INVALID_{field_name.upper()}:obs={obs_id}:date={bar_date}:val={raw!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise SurvivalDataValidationError(
+            f"OHLC_NON_NUMERIC_{field_name.upper()}:obs={obs_id}:date={bar_date}:val={raw!r}"
+        ) from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise SurvivalDataValidationError(
+            f"OHLC_NON_FINITE_OR_NON_POSITIVE_{field_name.upper()}:obs={obs_id}:date={bar_date}:val={val!r}"
+        )
+    return val
+
+
+def _validate_ohlc_bar(bar: Dict[str, Any], obs_id: str) -> Tuple[str, float, float, float, float]:
+    bar_date = str(bar.get("bar_date") or bar.get("date") or "").strip()
+    if not bar_date:
+        raise SurvivalDataValidationError(f"OHLC_MISSING_BAR_DATE:obs={obs_id}")
+    for key in ("open", "high", "low", "close"):
+        if key not in bar:
+            raise SurvivalDataValidationError(f"OHLC_MISSING_{key.upper()}:obs={obs_id}:date={bar_date}")
+    o_px = _parse_finite_positive_price(bar["open"], "open", obs_id, bar_date)
+    h_px = _parse_finite_positive_price(bar["high"], "high", obs_id, bar_date)
+    l_px = _parse_finite_positive_price(bar["low"], "low", obs_id, bar_date)
+    c_px = _parse_finite_positive_price(bar["close"], "close", obs_id, bar_date)
+
+    if h_px < l_px:
+        raise SurvivalDataValidationError(f"OHLC_HIGH_LT_LOW:obs={obs_id}:date={bar_date}:h={h_px}:l={l_px}")
+    if h_px < max(o_px, c_px):
+        raise SurvivalDataValidationError(
+            f"OHLC_HIGH_LT_BODY:obs={obs_id}:date={bar_date}:h={h_px}:o={o_px}:c={c_px}"
+        )
+    if l_px > min(o_px, c_px):
+        raise SurvivalDataValidationError(
+            f"OHLC_LOW_GT_BODY:obs={obs_id}:date={bar_date}:l={l_px}:o={o_px}:c={c_px}"
+        )
+    return bar_date, o_px, h_px, l_px, c_px
+
+
+def _validate_prior_closes(prior_closes: Sequence[float], obs_id: str) -> List[float]:
+    out: List[float] = []
+    for idx, c in enumerate(prior_closes):
+        out.append(_parse_finite_positive_price(c, f"prior_close_{idx}", obs_id, "PRIOR"))
+    return out
+
+
+def _finite_nonneg_optional(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v) or v < 0.0:
+        return None
+    return v
+
+
+def classify_merger_exit(
+    *,
+    delisting_reason: str,
+    entry_price: float,
+    tp_price: float,
+    sl_price: float,
+    final_settlement_px: Optional[float] = None,
+    merger_terms: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Unfrozen research classification for merger & pre-merger delisting exits (F-07).
+
+    Evaluates total economic consideration (cash + exchange_ratio * acquirer_close_px).
+    NEVER fabricates TP/SL when consideration is missing or pre-merger delisting is ambiguous.
+    Requires explicit PROJECT_OWNER approval before freezing any corporate-action rule.
+    """
+    reason = str(delisting_reason or "").strip().upper()
+    terms = merger_terms or {}
+    base_meta: Dict[str, Any] = {
+        "delisting_reason": reason,
+        "approval_status": "RESEARCH_HYPOTHESIS_UNFROZEN",
+    }
+
+    if reason in PRE_MERGER_DELIST_REASONS:
+        return {
+            "event_code": int(SurvivalEvent.CENSORED),
+            "data_status": "PRE_MERGER_DELISTING_AMBIGUOUS",
+            "is_excluded_for_data": True,
+            "realized_exit_price": None,
+            "total_return_pct": None,
+            "gap_through_sl": False,
+            "details": {**base_meta, "classification": "PRE_MERGER_DELISTING_AMBIGUOUS"},
+        }
+
+    # Resolve consideration based on corporate-action type
+    cash_px = _finite_nonneg_optional(terms.get("cash_per_share"))
+    exch_ratio = _finite_nonneg_optional(terms.get("exchange_ratio"))
+    acq_px = _finite_nonneg_optional(terms.get("acquirer_close_px"))
+    settle_px = _finite_nonneg_optional(final_settlement_px)
+    div_adj = _finite_nonneg_optional(terms.get("special_cash_dividend")) or 0.0
+
+    consideration: Optional[float] = None
+    basis = "MISSING"
+
+    if reason == "MERGER_CASH":
+        if cash_px is not None:
+            consideration = cash_px + div_adj
+            basis = "CASH_PER_SHARE"
+        elif settle_px is not None:
+            consideration = settle_px + div_adj
+            basis = "FINAL_SETTLEMENT_PX"
+    elif reason == "MERGER_STOCK":
+        if exch_ratio is not None and acq_px is not None and exch_ratio > 0.0 and acq_px > 0.0:
+            consideration = exch_ratio * acq_px + div_adj
+            basis = "EXCHANGE_RATIO_X_ACQUIRER_CLOSE"
+        elif settle_px is not None:
+            consideration = settle_px + div_adj
+            basis = "FINAL_SETTLEMENT_PX"
+    elif reason == "MERGER_MIXED":
+        if (
+            cash_px is not None
+            and exch_ratio is not None
+            and acq_px is not None
+            and exch_ratio > 0.0
+            and acq_px > 0.0
+        ):
+            consideration = cash_px + exch_ratio * acq_px + div_adj
+            basis = "CASH_PLUS_STOCK_CONSIDERATION"
+        elif settle_px is not None and terms.get("mixed_total_verified") is True:
+            consideration = settle_px + div_adj
+            basis = "VERIFIED_TOTAL_SETTLEMENT_PX"
+    else:
+        return {
+            "event_code": int(SurvivalEvent.CENSORED),
+            "data_status": "UNKNOWN_MERGER_CONSIDERATION",
+            "is_excluded_for_data": True,
+            "realized_exit_price": None,
+            "total_return_pct": None,
+            "gap_through_sl": False,
+            "details": {**base_meta, "classification": "UNRECOGNIZED_MERGER_TYPE"},
+        }
+
+    if consideration is None or not math.isfinite(consideration):
+        return {
+            "event_code": int(SurvivalEvent.CENSORED),
+            "data_status": "UNKNOWN_MERGER_CONSIDERATION",
+            "is_excluded_for_data": True,
+            "realized_exit_price": None,
+            "total_return_pct": None,
+            "gap_through_sl": False,
+            "details": {**base_meta, "classification": "MISSING_MERGER_CONSIDERATION", "basis": basis},
+        }
+
+    tot_ret = (consideration - entry_price) / entry_price
+    meta = {
+        **base_meta,
+        "basis": basis,
+        "cash_per_share": cash_px,
+        "exchange_ratio": exch_ratio,
+        "acquirer_close_px": acq_px,
+        "special_cash_dividend": div_adj,
+        "economic_consideration": round(consideration, 6),
+        "total_return_pct": round(tot_ret, 6),
+    }
+
+    if consideration >= tp_price:
+        return {
+            "event_code": int(SurvivalEvent.TP),
+            "data_status": "OK",
+            "is_excluded_for_data": False,
+            "realized_exit_price": consideration,
+            "total_return_pct": round(tot_ret, 6),
+            "gap_through_sl": False,
+            "details": {**meta, "classification": f"{reason}_HIT_TP"},
+        }
+    if consideration <= sl_price:
+        return {
+            "event_code": int(SurvivalEvent.SL),
+            "data_status": "OK",
+            "is_excluded_for_data": False,
+            "realized_exit_price": consideration,
+            "total_return_pct": round(tot_ret, 6),
+            "gap_through_sl": consideration < sl_price,
+            "details": {**meta, "classification": f"{reason}_NEGATIVE_STOP_BREACH"},
+        }
+    cls_lbl = f"{reason}_NEGATIVE_RETURN_ABOVE_SL" if tot_ret < 0.0 else f"{reason}_NEUTRAL_EXIT"
+    return {
+        "event_code": int(SurvivalEvent.CENSORED),
+        "data_status": "OK",
+        "is_excluded_for_data": False,
+        "realized_exit_price": consideration,
+        "total_return_pct": round(tot_ret, 6),
+        "gap_through_sl": False,
+        "details": {**meta, "classification": cls_lbl},
+    }
 
 
 def _sma(values: Sequence[float], end_idx: int, window: int) -> Optional[float]:
@@ -90,46 +289,53 @@ def label_forward_path(
     delisting_date: Optional[str] = None,
     delisting_reason: str = "ACTIVE",
     final_settlement_px: Optional[float] = None,
+    merger_terms: Optional[Dict[str, Any]] = None,
 ) -> SurvivalObservation:
     """Label a single trade hypothesis causally along forward daily OHLC bars.
 
     IMPORTANT:
+      - Raises SurvivalDataValidationError on NaN/Inf/non-positive/inconsistent OHLC bars
+        or non-finite feature values (fail-closed; NEVER silently censors corrupt bars).
       - If has_explicit_timeout_rule is False, reaching end of forward_bars yields
         SurvivalEvent.CENSORED (0) — NEVER Event C (TIMEOUT).
       - If has_explicit_timeout_rule is True and explicit_timeout_bars is reached
         before TP/SL/D, yields SurvivalEvent.TIMEOUT (3).
       - If forward_bars ends BEFORE explicit_timeout_bars, yields CENSORED (0).
     """
-    if entry_price <= 0 or not math.isfinite(entry_price):
-        raise ValueError(f"Invalid entry_price for {obs_id}: {entry_price}")
-    if tp_price <= entry_price or not math.isfinite(tp_price):
-        raise ValueError(f"tp_price must exceed entry_price for {obs_id}")
-    if sl_price <= 0 or sl_price >= entry_price or not math.isfinite(sl_price):
-        raise ValueError(f"sl_price must satisfy 0 < sl_price < entry_price for {obs_id}")
+    if entry_price is None or isinstance(entry_price, bool) or not math.isfinite(entry_price) or entry_price <= 0:
+        raise SurvivalDataValidationError(f"Invalid entry_price for {obs_id}: {entry_price!r}")
+    if tp_price is None or isinstance(tp_price, bool) or not math.isfinite(tp_price) or tp_price <= entry_price:
+        raise SurvivalDataValidationError(f"tp_price must exceed entry_price for {obs_id}")
+    if sl_price is None or isinstance(sl_price, bool) or not math.isfinite(sl_price) or sl_price <= 0 or sl_price >= entry_price:
+        raise SurvivalDataValidationError(f"sl_price must satisfy 0 < sl_price < entry_price for {obs_id}")
     if has_explicit_timeout_rule and (explicit_timeout_bars is None or explicit_timeout_bars <= 0):
         raise ValueError("explicit_timeout_bars must be a positive int when has_explicit_timeout_rule=True")
     if not forward_bars:
-        raise ValueError(f"forward_bars must not be empty for {obs_id}")
+        raise SurvivalDataValidationError(f"forward_bars must not be empty for {obs_id}")
 
     t_cfg = trend_cfg or TrendBreakdownConfig(rule=TrendBreakdownRule.NONE)
-    clean_features = {str(k): float(v) for k, v in features.items()}
+    clean_features: Dict[str, float] = {}
+    for k, v in features.items():
+        if v is None or isinstance(v, bool):
+            raise SurvivalDataValidationError(f"FEATURE_INVALID:obs={obs_id}:key={k}:val={v!r}")
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise SurvivalDataValidationError(f"FEATURE_NON_FINITE:obs={obs_id}:key={k}:val={v!r}")
+        clean_features[str(k)] = fv
 
-    closes_hist: List[float] = [float(c) for c in prior_closes]
+    closes_hist: List[float] = _validate_prior_closes(prior_closes, obs_id)
     streak_below_fast = 0
     reason_upper = str(delisting_reason or "ACTIVE").strip().upper()
 
     for step_idx, bar in enumerate(forward_bars, start=1):
-        bar_date = str(bar.get("bar_date") or bar.get("date") or "").strip()
-        o_px = float(bar["open"])
-        h_px = float(bar["high"])
-        l_px = float(bar["low"])
-        c_px = float(bar["close"])
-        if h_px < l_px or min(o_px, h_px, l_px, c_px) <= 0:
-            raise ValueError(f"Invalid OHLC bar on {bar_date} for {obs_id}")
+        bar_date, o_px, h_px, l_px, c_px = _validate_ohlc_bar(bar, obs_id)
 
-        # 1. Explicit adverse delisting on this date -> adverse loss event (NOT right censoring)
+        # 1. Explicit adverse delisting or merger corporate-action on/before this bar
         if delisting_date and bar_date >= delisting_date and reason_upper in ADVERSE_DELIST_REASONS:
-            settle = float(final_settlement_px) if final_settlement_px is not None else c_px
+            settle = _finite_nonneg_optional(final_settlement_px)
+            if settle is None:
+                settle = c_px
+            tot_ret = (settle - entry_price) / entry_price
             return SurvivalObservation(
                 obs_id=obs_id,
                 symbol=symbol,
@@ -150,8 +356,50 @@ def label_forward_path(
                 delist_flag=True,
                 timeout_rule_applied=False,
                 trend_rule_id=t_cfg.rule.value,
+                data_status="OK",
+                total_return_pct=round(tot_ret, 6),
+                corporate_action_details={"delisting_reason": reason_upper, "settlement_px": settle},
                 gap_through_sl=settle < sl_price,
                 realized_exit_price=settle,
+            )
+
+        if delisting_date and bar_date >= delisting_date and (
+            reason_upper in MERGER_DELIST_REASONS or reason_upper in PRE_MERGER_DELIST_REASONS
+        ):
+            m_res = classify_merger_exit(
+                delisting_reason=reason_upper,
+                entry_price=entry_price,
+                tp_price=tp_price,
+                sl_price=sl_price,
+                final_settlement_px=final_settlement_px,
+                merger_terms=merger_terms,
+            )
+            return SurvivalObservation(
+                obs_id=obs_id,
+                symbol=symbol,
+                security_id=security_id,
+                entry_date=entry_date,
+                decision_time=decision_time,
+                available_at=available_at,
+                published_at=published_at,
+                retrieved_at=retrieved_at,
+                revision_no=revision_no,
+                group_key=group_key,
+                regime=regime,
+                features=clean_features,
+                duration_days=step_idx,
+                event_code=m_res["event_code"],
+                label_end_date=bar_date,
+                tie_status="CLEAR",
+                delist_flag=True,
+                timeout_rule_applied=False,
+                trend_rule_id=t_cfg.rule.value,
+                is_excluded_for_data=m_res["is_excluded_for_data"],
+                data_status=m_res["data_status"],
+                total_return_pct=m_res["total_return_pct"],
+                corporate_action_details=m_res["details"],
+                gap_through_sl=m_res["gap_through_sl"],
+                realized_exit_price=m_res["realized_exit_price"],
             )
 
         # 2. Check intrabar TP and SL hits

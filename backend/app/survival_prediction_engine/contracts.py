@@ -12,9 +12,17 @@ from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
-MODULE_VERSION = "0.1.0-stage3-cpu-baseline"
+MODULE_VERSION = "0.2.0-stage32-repaired"
 DEFAULT_HORIZONS: Tuple[int, ...] = (1, 3, 5, 10, 20)
 NOVARTIS_V25_PARITY_STATUS = "NOT_VERIFIED"
+
+
+class SurvivalDataValidationError(ValueError):
+    """Fail-closed error raised on corrupt/non-finite/inconsistent OHLCV or feature inputs."""
+
+
+class ModelConvergenceError(RuntimeError):
+    """Fail-closed error raised when a survival sub-model fails to converge."""
 
 # Hard governance boundaries (immutable in prototype)
 RESEARCH_ONLY = True
@@ -149,6 +157,10 @@ class SurvivalObservation:
     timeout_rule_applied: bool = False
     trend_rule_id: str = "NONE"
     is_excluded_for_tie: bool = False
+    is_excluded_for_data: bool = False
+    data_status: str = "OK"             # OK | UNKNOWN_MERGER_CONSIDERATION | PRE_MERGER_DELISTING_AMBIGUOUS
+    total_return_pct: Optional[float] = None
+    corporate_action_details: Dict[str, Any] = field(default_factory=dict)
     gap_through_sl: bool = False
     realized_exit_price: Optional[float] = None
 
