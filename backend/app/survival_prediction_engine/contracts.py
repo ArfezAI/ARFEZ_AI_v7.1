@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
-MODULE_VERSION = "0.2.1-stage322-repaired"
+MODULE_VERSION = "0.2.2-stage323-integrity"
 DEFAULT_HORIZONS: Tuple[int, ...] = (1, 3, 5, 10, 20)
 NOVARTIS_V25_PARITY_STATUS = "NOT_VERIFIED"
 

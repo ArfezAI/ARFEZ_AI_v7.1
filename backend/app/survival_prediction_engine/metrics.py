@@ -18,6 +18,7 @@ from collections import defaultdict
 from datetime import date as _date
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from backend.app.survival_prediction_engine.contracts import SurvivalDataValidationError
 from backend.app.survival_prediction_engine.estimators import StepCurveResult, fit_aalen_johansen
 
 
@@ -474,6 +475,41 @@ def ipcw_rmst_time_error(
     }
 
 
+def _validate_bootstrap_inputs(
+    entry_dates: Sequence[str],
+    model_contrib: Sequence[float],
+    base_contrib: Sequence[float],
+    weights: Sequence[float],
+) -> None:
+    """Fail-closed length validation preventing silent zip() truncation."""
+    n_e = len(entry_dates)
+    n_m = len(model_contrib)
+    n_b = len(base_contrib)
+    n_w = len(weights)
+    if not (n_e == n_m == n_b == n_w):
+        raise SurvivalDataValidationError(
+            f"INPUT_LENGTH_MISMATCH:entry_dates={n_e}:model_contrib={n_m}:base_contrib={n_b}:weights={n_w}"
+        )
+
+
+def _draw_block_spans(
+    n_slots: int,
+    block_length: int,
+    block_mode: str,
+    rng: random.Random,
+) -> List[Tuple[int, int]]:
+    """Production block-span sampler returning exact-length (start, take) spans summing to n_slots."""
+    n_avail = n_slots if block_mode == "CIRCULAR" else max(0, n_slots - block_length + 1)
+    spans: List[Tuple[int, int]] = []
+    taken = 0
+    while taken < n_slots:
+        start = rng.randrange(n_avail)
+        take = min(block_length, n_slots - taken)
+        spans.append((start, take))
+        taken += take
+    return spans
+
+
 def date_clustered_brier_delta_ci(
     entry_dates: Sequence[str],
     model_contrib: Sequence[float],
@@ -484,6 +520,7 @@ def date_clustered_brier_delta_ci(
     seed: int = 42,
 ) -> Dict[str, Any]:
     """Date-clustered bootstrap 95% CI for ΔBrier = Brier_model - Brier_baseline (negative = improvement)."""
+    _validate_bootstrap_inputs(entry_dates, model_contrib, base_contrib, weights)
     by_date: Dict[str, Tuple[float, float]] = defaultdict(lambda: (0.0, 0.0))
     for d, mc, bc, w in zip(entry_dates, model_contrib, base_contrib, weights):
         prev_diff, prev_w = by_date[str(d)]
@@ -578,18 +615,33 @@ def moving_block_brier_delta_ci(
     if block_mode not in ("CIRCULAR", "NON_CIRCULAR"):
         raise ValueError(f"Unsupported block_mode: {block_mode!r}")
 
+    _validate_bootstrap_inputs(entry_dates, model_contrib, base_contrib, weights)
+
     by_date: Dict[str, Tuple[float, float]] = defaultdict(lambda: (0.0, 0.0))
     for d, mc, bc, w in zip(entry_dates, model_contrib, base_contrib, weights):
-        ds = str(d)
+        ds = str(d).strip()
+        if not ds:
+            raise SurvivalDataValidationError("EMPTY_ENTRY_DATE")
         prev_diff, prev_w = by_date[ds]
         by_date[ds] = (prev_diff + (mc - bc), prev_w + w)
 
     obs_dates = sorted(by_date.keys())
     gap_info = _detect_calendar_gaps(obs_dates)
     missing_cal_count = 0
+    uncovered_dates: List[str] = []
 
     if trading_calendar is not None:
-        cal_dates = sorted({str(d) for d in trading_calendar})
+        cal_set = {str(d).strip() for d in trading_calendar if str(d).strip()}
+        if obs_dates and not cal_set:
+            raise SurvivalDataValidationError(
+                f"CALENDAR_COVERAGE_ERROR:empty_trading_calendar:observed_count={len(obs_dates)}"
+            )
+        uncovered_dates = sorted(set(obs_dates) - cal_set)
+        if uncovered_dates:
+            raise SurvivalDataValidationError(
+                f"CALENDAR_COVERAGE_ERROR:missing_count={len(uncovered_dates)}:sample={uncovered_dates[:5]}"
+            )
+        cal_dates = sorted(cal_set)
         if obs_dates:
             lo_d, hi_d = obs_dates[0], obs_dates[-1]
             cal_span = [d for d in cal_dates if lo_d <= d <= hi_d]
@@ -603,7 +655,7 @@ def moving_block_brier_delta_ci(
             else:
                 series.append((0.0, 0.0))
                 missing_cal_count += 1
-        calendar_aligned = True
+        calendar_aligned = bool(obs_dates) and len(uncovered_dates) == 0
     else:
         dates = obs_dates
         series = [by_date[d] for d in dates]
@@ -620,6 +672,7 @@ def moving_block_brier_delta_ci(
         "n_calendar_slots": n_slots,
         "calendar_aligned": calendar_aligned,
         "missing_calendar_dates_count": missing_cal_count,
+        "uncovered_observed_dates_count": len(uncovered_dates),
         **gap_info,
     }
     if n_slots == 0 or tot_w <= 0:
@@ -669,13 +722,9 @@ def moving_block_brier_delta_ci(
     for _ in range(n_boot):
         b_diff = 0.0
         b_w = 0.0
-        taken = 0
-        while taken < n_slots:
-            start = rng.randrange(n_avail)
-            take = min(block_length, n_slots - taken)
+        for start, take in _draw_block_spans(n_slots, block_length, block_mode, rng):
             b_diff += pref_d[start + take] - pref_d[start]
             b_w += pref_w[start + take] - pref_w[start]
-            taken += take
         if b_w > 0:
             boot_vals.append(b_diff / b_w)
     boot_vals.sort()
